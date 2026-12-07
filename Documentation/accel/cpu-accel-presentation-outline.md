@@ -181,17 +181,13 @@ against an owned CPU.
 
 ### On-slide content
 
-| Tool | CPUs | Samples | Weighted mean | Maximum | Samples > 1 µs |
-|---|---|---:|---:|---:|---:|
-| cpu-accel `user-oslat` | 5, 7, 9, 11 | 17,146,540,420,604 | 20.155598190 ns | 380 ns | 0 |
-| rt-tests `oslat` | 4, 6, 8, 10 | 15,240,596,761,793 | 22.676174219 ns | 9,232 ns | 345,581,176 |
-
-- Both tools exited `0`.
+- Rebased onto Linux `v7.3` final.
 - Kernel: `7.3.0-accel-tlbfix-00019-ge4bcafcc86d4`.
-- Base: Linux `v7.3` final (`c03c1a14507d…`).
 - Validation ladder: 60 seconds, 10 minutes, one hour, and 24 hours.
-- `user-oslat` per-CPU maxima: 380, 280, 270, and 330 ns.
-- All workers stayed active for the full requested duration.
+- Final 24-hour stage: both tools exited `0`.
+- `user-oslat` maximum: `380 ns`, with `0` samples above `1 µs`.
+- rt-tests `oslat` maximum: `9,232 ns`.
+- Detailed results are retained in backing slide 9.
 
 ### Speaker notes
 
@@ -507,7 +503,8 @@ TLB maintenance, and synchronous IPI waits.
 | Deletions | 3,437 | 872 |
 | Wrapper-family paths | 1,539 | 219 |
 
-- Full current tracked diff: 438 files, 41,126 insertions, 876 deletions.
+- Full current tracked diff: 440 files, 42,491 insertions, 876 deletions.
+- Primary non-module population unchanged: 309 files, 3,215 insertions, 872 deletions.
 - Retained wrapper call sites: 218 files and 526 calls.
 - Internal call-site audit: 218/218 files pass.
 - Internal semantic audit: 90/90 files pass.
@@ -542,19 +539,20 @@ pending.
 - [`workqueue_sync_wait_begin()`](https://github.com/k-rister/linux/blob/e4bcafcc86d44b6e8e800f54a9394dbc9ff507d/kernel/workqueue.c#L4353-L4374)
 - [`cpu_accel_destroy_workqueue()`](https://github.com/k-rister/linux/blob/e4bcafcc86d44b6e8e800f54a9394dbc9ff507d/kernel/workqueue.c#L6382-L6397)
 
-## Backing slide 8 — Validation methodology
+## Backing slide 8 — Validation methodology and v7.3-final ladder
 
 ### On-slide content
 
 - Host: Simon.
-- Kernel: `7.3.0-rc3-accel-tlbfix-00522-gda8c5e8e7e62`.
+- Kernel: `7.3.0-accel-tlbfix-00019-ge4bcafcc86d4`.
 - Tuned profile: `cpu-partitioning`.
 - Housekeeping CPUs: 0–3.
 - Isolated CPUs: 4–11.
 - cpu-accel workers: 5, 7, 9, 11.
 - rt-tests workers: 4, 6, 8, 10.
 - Launchers constrained to housekeeping CPUs.
-- Both tools ran concurrently for 86,400 seconds.
+- Validation ladder: 60 seconds, 10 minutes, one hour, and 24 hours.
+- Final stage: both tools ran concurrently for 86,400 seconds.
 
 ### Speaker notes
 
@@ -564,10 +562,17 @@ housekeeping CPUs 0–3 and isolated CPUs 4–11. The cpu-accel workers use
 processes and launchers are constrained to the housekeeping CPUs so test control
 does not run on isolated CPUs.
 
-The run is exact-current: it used the post-reduction module and control tool,
-not an earlier binary. Both tools ran concurrently, so the comparison includes
-the effect of running another busy low-latency workload on adjacent isolated
-CPUs.
+The final stage is exact-current: it used the v7.3-final rebase module and
+control tool, not an earlier binary. Both tools ran concurrently, so the
+comparison includes the effect of running another busy low-latency workload on
+adjacent isolated CPUs.
+
+The first one-hour attempt is not counted as a pass. An `sd_mod` load triggered
+a conservative kernel-range TLB flush and stopped the owners before the full
+hour. The rerun preloaded `sd_mod` and forced `fwupd-refresh.service`; all four
+workers then remained active for the full requested hour. This distinction is
+important because it separates an environmental trigger from a rebase or latency
+regression.
 
 Scheduler-class observations were captured separately because the long-run
 process capture could otherwise perturb the measured interval. The cpu-accel
@@ -656,7 +661,7 @@ Raw evidence remains on Simon under:
 
 Close the detailed section by separating implementation state from review state.
 The internal implementation and audit work is closed for the tested scope. The
-full tracked diff is still large—438 files, 41,126 insertions, and 876
+full tracked diff is still large—440 files, 42,491 insertions, and 876
 deletions—so external review should focus on x86 ownership, workqueue semantics,
 IRQ affinity, MMU/TLB/reclaim, SMP and CPU transitions, and the required
 driver-specific ordering changes.

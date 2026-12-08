@@ -4,8 +4,10 @@
 #include <linux/capability.h>
 #include <linux/completion.h>
 #include <linux/cpu.h>
+#include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/init.h>
+#include <linux/iommufd.h>
 #include <linux/interrupt.h>
 #include <linux/irq.h>
 #include <linux/irq_accel.h>
@@ -29,6 +31,8 @@
 #include <linux/string.h>
 #include <linux/timekeeping.h>
 #include <linux/topology.h>
+#include <linux/vfio.h>
+#include <linux/xarray.h>
 #include <trace/events/cpu_accel.h>
 #include <trace/events/sched.h>
 #include <linux/timer.h>
@@ -339,6 +343,7 @@ static u64 cpu_accel_counter_delta(u64 end, u64 start)
 #define CPU_ACCEL_MAX_REGIONS		64U
 #define CPU_ACCEL_DEVICE_MOCK_IOVA_START	(1ULL << 30)
 #define CPU_ACCEL_DEVICE_MOCK_IOVA_END	((1ULL << 40) - 1)
+#define CPU_ACCEL_VFIO_PIN_CHUNK		64U
 
 struct cpu_accel_region_vma {
 	struct cpu_accel_region *region;
@@ -416,8 +421,18 @@ struct cpu_accel_device_attachment {
 	u32 state;
 	int result;
 	const struct cpu_accel_provider_ops *ops;
+	void *provider_private;
 	bool attached;
 };
+
+struct cpu_accel_vfio_iommufd_state {
+	struct file *device_file;
+	struct vfio_device *vdev;
+	struct iommufd_ctx *ictx;
+};
+
+static DEFINE_XARRAY(cpu_accel_vfio_iommufd_devices);
+static DEFINE_MUTEX(cpu_accel_vfio_iommufd_lock);
 
 struct cpu_accel_user_image {
 	struct task_struct *task;
@@ -1768,10 +1783,308 @@ static const struct cpu_accel_provider_ops cpu_accel_mock_provider_ops = {
 	.release = cpu_accel_mock_release,
 };
 
+static void cpu_accel_vfio_iommufd_state_free(struct cpu_accel_device *dev)
+{
+	struct cpu_accel_vfio_iommufd_state *state = dev->device.provider_private;
+	unsigned int index;
+
+	if (!state)
+		return;
+
+	mutex_lock(&cpu_accel_vfio_iommufd_lock);
+	xa_erase(&cpu_accel_vfio_iommufd_devices,
+		 (unsigned long)state->vdev);
+
+	for (index = 0; index < ARRAY_SIZE(dev->device.mappings); index++) {
+		struct cpu_accel_device_mapping *mapping =
+			&dev->device.mappings[index];
+
+		if (mapping->present && mapping->live &&
+		    mapping->mapping_type == CPU_ACCEL_DEVICE_MAPPING_DMA)
+			vfio_unpin_pages(state->vdev, mapping->iova,
+					 mapping->size_bytes >> PAGE_SHIFT);
+	}
+
+	vfio_device_put_registration(state->vdev);
+	fput(state->device_file);
+	iommufd_ctx_put(state->ictx);
+	kfree(state);
+	dev->device.provider_private = NULL;
+	mutex_unlock(&cpu_accel_vfio_iommufd_lock);
+}
+
+static int cpu_accel_vfio_validate_attach(struct cpu_accel_device *dev,
+					  const struct cpu_accel_device_attach *attach)
+{
+	struct cpu_accel_vfio_iommufd_state *state;
+	struct file *device_file;
+	struct vfio_device *vdev;
+	struct iommufd_ctx *ictx;
+	int ret;
+
+	if (attach->iommufd < 0 || attach->device_fd < 0)
+		return -EINVAL;
+
+	state = kzalloc_obj(*state, GFP_KERNEL);
+	if (!state)
+		return -ENOMEM;
+
+	device_file = fget(attach->device_fd);
+	if (!device_file) {
+		ret = -EBADF;
+		goto fail_state;
+	}
+
+	vdev = vfio_device_get_from_file(device_file);
+	if (IS_ERR(vdev)) {
+		ret = PTR_ERR(vdev);
+		goto fail_file;
+	}
+
+	ictx = iommufd_ctx_from_fd(attach->iommufd);
+	if (IS_ERR(ictx)) {
+		ret = PTR_ERR(ictx);
+		goto fail_vdev;
+	}
+
+	if (vfio_iommufd_device_ictx(vdev) != ictx) {
+		ret = -EXDEV;
+		goto fail_ictx;
+	}
+
+	state->device_file = device_file;
+	state->vdev = vdev;
+	state->ictx = ictx;
+
+	mutex_lock(&cpu_accel_vfio_iommufd_lock);
+	ret = xa_insert(&cpu_accel_vfio_iommufd_devices,
+			(unsigned long)vdev, state, GFP_KERNEL);
+	mutex_unlock(&cpu_accel_vfio_iommufd_lock);
+	if (ret)
+		goto fail_ictx;
+
+	dev->device.provider_private = state;
+	return 0;
+
+fail_ictx:
+	iommufd_ctx_put(ictx);
+fail_vdev:
+	vfio_device_put_registration(vdev);
+fail_file:
+	fput(device_file);
+fail_state:
+	kfree(state);
+	return ret;
+}
+
+static int cpu_accel_vfio_fill_capabilities(struct cpu_accel_device *dev,
+					    struct cpu_accel_device_capabilities *capabilities)
+{
+	const struct cpu_accel_vfio_iommufd_state *state =
+		dev->device.provider_private;
+
+	if (!state)
+		return -ENOENT;
+
+	*capabilities = (struct cpu_accel_device_capabilities){
+		.device_epoch = dev->device.epoch,
+		.iova_start = 0,
+		.iova_end = U64_MAX,
+		.iova_alignment = PAGE_SIZE,
+		.max_dma_mapping_bytes = 1ULL << 30,
+		.max_mmio_mapping_bytes = 0,
+		.provider = CPU_ACCEL_DEVICE_PROVIDER_VFIO_IOMMUFD,
+		.max_dma_mappings = CPU_ACCEL_MAX_DEVICE_DMA_MAPPINGS,
+		.max_mmio_mappings = 0,
+		.supported_dma_directions =
+			(1U << CPU_ACCEL_DMA_DIRECTION_TO_DEVICE) |
+			(1U << CPU_ACCEL_DMA_DIRECTION_FROM_DEVICE) |
+			(1U << CPU_ACCEL_DMA_DIRECTION_BIDIRECTIONAL),
+		.max_bar_index = 0,
+	};
+	return 0;
+}
+
+static u32 cpu_accel_vfio_supported_directions(struct cpu_accel_device *dev)
+{
+	(void)dev;
+	return (1U << CPU_ACCEL_DMA_DIRECTION_TO_DEVICE) |
+		(1U << CPU_ACCEL_DMA_DIRECTION_FROM_DEVICE) |
+		(1U << CPU_ACCEL_DMA_DIRECTION_BIDIRECTIONAL);
+}
+
+static int cpu_accel_vfio_map_dma(struct cpu_accel_device *dev,
+				  const struct cpu_accel_region *region,
+				  const struct cpu_accel_device_dma_map *map,
+				  struct cpu_accel_device_mapping *mapping)
+{
+	const struct cpu_accel_vfio_iommufd_state *state =
+		dev->device.provider_private;
+	struct page *pinned[CPU_ACCEL_VFIO_PIN_CHUNK];
+	unsigned long region_base = (unsigned long)region->address;
+	unsigned long pinned_bytes = 0;
+	unsigned int remaining = region->bytes >> PAGE_SHIFT;
+	unsigned long offset = 0;
+	int prot;
+	int ret;
+
+	(void)mapping;
+	if (!state)
+		return -ENOENT;
+	if (!PAGE_ALIGNED(map->iova) || !PAGE_ALIGNED(region->bytes) ||
+	    !region->bytes || region->bytes > 1ULL << 30)
+		return -EINVAL;
+	if (map->iova > U64_MAX - region->bytes)
+		return -EINVAL;
+
+	switch (map->direction) {
+	case CPU_ACCEL_DMA_DIRECTION_TO_DEVICE:
+		prot = IOMMU_READ;
+		break;
+	case CPU_ACCEL_DMA_DIRECTION_FROM_DEVICE:
+		prot = IOMMU_WRITE;
+		break;
+	case CPU_ACCEL_DMA_DIRECTION_BIDIRECTIONAL:
+		prot = IOMMU_READ | IOMMU_WRITE;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	while (remaining) {
+		unsigned int chunk = min_t(unsigned int, remaining,
+					   CPU_ACCEL_VFIO_PIN_CHUNK);
+		unsigned int index;
+
+		ret = vfio_pin_pages(state->vdev, map->iova + offset, chunk,
+				     prot, pinned);
+		if (ret < 0)
+			goto fail_unpin;
+		if (ret != chunk) {
+			pinned_bytes += (unsigned long)ret << PAGE_SHIFT;
+			ret = -EIO;
+			goto fail_unpin;
+		}
+		pinned_bytes += (unsigned long)chunk << PAGE_SHIFT;
+
+		for (index = 0; index < chunk; index++) {
+			void *address = (void *)(region_base +
+						 offset +
+						 index * PAGE_SIZE);
+			struct page *expected =
+				vmalloc_to_page(address);
+
+			if (!expected || pinned[index] != expected) {
+				ret = -EFAULT;
+				goto fail_unpin;
+			}
+		}
+
+		offset += (unsigned long)chunk << PAGE_SHIFT;
+		remaining -= chunk;
+	}
+
+	return 0;
+
+fail_unpin:
+	if (pinned_bytes)
+		vfio_unpin_pages(state->vdev, map->iova,
+				 pinned_bytes >> PAGE_SHIFT);
+	return ret;
+}
+
+static int cpu_accel_vfio_unmap_dma(struct cpu_accel_device *dev,
+				    const struct cpu_accel_device_mapping *mapping)
+{
+	const struct cpu_accel_vfio_iommufd_state *state =
+		dev->device.provider_private;
+
+	if (!state)
+		return -ENOENT;
+	if (!PAGE_ALIGNED(mapping->iova) || !mapping->size_bytes ||
+	    !PAGE_ALIGNED(mapping->size_bytes))
+		return -EINVAL;
+
+	vfio_unpin_pages(state->vdev, mapping->iova,
+			 mapping->size_bytes >> PAGE_SHIFT);
+	return 0;
+}
+
+static int cpu_accel_vfio_map_mmio(struct cpu_accel_device *dev,
+				   const struct cpu_accel_device_mmio_map *map,
+				   struct cpu_accel_device_mapping *mapping)
+{
+	(void)dev;
+	(void)map;
+	(void)mapping;
+	return -EOPNOTSUPP;
+}
+
+static int cpu_accel_vfio_unmap_mmio(struct cpu_accel_device *dev,
+				     const struct cpu_accel_device_mapping *mapping)
+{
+	(void)dev;
+	(void)mapping;
+	return -EOPNOTSUPP;
+}
+
+static int cpu_accel_vfio_mask_interrupts(struct cpu_accel_device *dev)
+{
+	(void)dev;
+	return -EOPNOTSUPP;
+}
+
+static int cpu_accel_vfio_unmask_interrupts(struct cpu_accel_device *dev)
+{
+	(void)dev;
+	return -EOPNOTSUPP;
+}
+
+static int cpu_accel_vfio_begin_quiesce(struct cpu_accel_device *dev)
+{
+	(void)dev;
+	return -EOPNOTSUPP;
+}
+
+static int cpu_accel_vfio_end_quiesce(struct cpu_accel_device *dev)
+{
+	(void)dev;
+	return -EOPNOTSUPP;
+}
+
+static int cpu_accel_vfio_reset(struct cpu_accel_device *dev)
+{
+	(void)dev;
+	return -EOPNOTSUPP;
+}
+
+static int cpu_accel_vfio_release(struct cpu_accel_device *dev)
+{
+	cpu_accel_vfio_iommufd_state_free(dev);
+	return 0;
+}
+
+static const struct cpu_accel_provider_ops cpu_accel_vfio_iommufd_provider_ops = {
+	.validate_attach = cpu_accel_vfio_validate_attach,
+	.fill_capabilities = cpu_accel_vfio_fill_capabilities,
+	.dma_supported_directions = cpu_accel_vfio_supported_directions,
+	.map_dma = cpu_accel_vfio_map_dma,
+	.unmap_dma = cpu_accel_vfio_unmap_dma,
+	.map_mmio = cpu_accel_vfio_map_mmio,
+	.unmap_mmio = cpu_accel_vfio_unmap_mmio,
+	.mask_interrupts = cpu_accel_vfio_mask_interrupts,
+	.unmask_interrupts = cpu_accel_vfio_unmask_interrupts,
+	.begin_quiesce = cpu_accel_vfio_begin_quiesce,
+	.end_quiesce = cpu_accel_vfio_end_quiesce,
+	.reset = cpu_accel_vfio_reset,
+	.release = cpu_accel_vfio_release,
+};
+
 static const struct cpu_accel_provider_ops * const
 cpu_accel_provider_ops_table[] = {
 	[CPU_ACCEL_DEVICE_PROVIDER_MOCK] = &cpu_accel_mock_provider_ops,
-	[CPU_ACCEL_DEVICE_PROVIDER_VFIO_IOMMUFD] = NULL,
+	[CPU_ACCEL_DEVICE_PROVIDER_VFIO_IOMMUFD] =
+		&cpu_accel_vfio_iommufd_provider_ops,
 };
 
 static int cpu_accel_provider_ops_for(u32 provider,
@@ -1806,13 +2119,13 @@ static int cpu_accel_device_attach(struct cpu_accel_device *dev,
 	ret = cpu_accel_provider_ops_for(attach->provider, &ops);
 	if (ret)
 		return ret;
-	ret = ops->validate_attach(dev, attach);
-	if (ret)
-		return ret;
 	if (dev->device.attached)
 		return -EBUSY;
 	if (!cpu_accel_device_domain_idle(dev))
 		return -EBUSY;
+	ret = ops->validate_attach(dev, attach);
+	if (ret)
+		return ret;
 
 	epoch = atomic64_inc_return(&cpu_accel_device_epoch_sequence);
 	if (!epoch)
@@ -5532,5 +5845,6 @@ static void __exit cpu_accel_exit(void)
 module_init(cpu_accel_init);
 module_exit(cpu_accel_exit);
 
+MODULE_IMPORT_NS("IOMMUFD");
 MODULE_DESCRIPTION("Single-CPU accelerator lifecycle foundation prototype");
 MODULE_LICENSE("GPL");

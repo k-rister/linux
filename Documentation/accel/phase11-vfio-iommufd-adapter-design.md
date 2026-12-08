@@ -2,7 +2,9 @@
 
 Date: 2026-12-08
 Branch: `codex/accelerator-v7.3-rebase`
-Status: draft for subsystem review; no adapter implementation exists
+Status: research prototype; core validation-only adapter implemented; software
+	gates pass; device profile and physical matrix remain pending; upstream
+	review is intentionally bypassed
 
 ## Objective
 
@@ -13,8 +15,23 @@ poll-only DMA and MMIO access to a sealed accelerator domain, and fail
 deterministically when descriptor identity, IOMMU isolation, interrupt policy,
 quiesce, reset, or mapping validation cannot be guaranteed.
 
-This document is an implementation prerequisite, not a claim that VFIO,
-IOMMUFD, physical-device, or active-dataplane support is complete.
+This document records the prototype boundary and implementation status. It is
+not a claim that VFIO, IOMMUFD, physical-device, or active-dataplane support is
+complete.
+
+## Research-prototype decision
+
+On 2026-12-08 the project owner chose to treat this branch as a research
+prototype and to bypass upstream maintainer review as a gate. No upstream
+submission is planned at this time.
+
+That decision does not weaken the in-tree safety boundary. The prototype still
+must reject non-device descriptors, mismatched IOMMUFD contexts, unsafe DMA
+directions, and mappings whose backing pages do not match the selected
+cpu-accel region. It must also keep MMIO, interrupt masking, quiesce, reset,
+and active-dataplane support disabled until explicit implementations exist.
+The current adapter additionally permits only one cpu-accel attachment per
+VFIO device.
 
 ## Non-goals
 
@@ -54,6 +71,13 @@ operation, acquire the device registration under the VFIO locking rules, and
 provide a symmetric put operation. This helper needs review by the VFIO
 maintainers before implementation.
 
+The prototype implements this helper as `vfio_device_get_from_file()`. The
+caller supplies the file reference; the helper validates the VFIO device-cdev
+file operation and private data, then acquires a registration reference. A
+module-global registry keyed by `struct vfio_device *` makes a second
+cpu-accel attachment to the same device fail with `-EBUSY` while the original
+attachment remains valid.
+
 ## Fixed DMA model
 
 The ABI 26 `DEVICE_DMA_MAP` operation must remain a kernel-authorized
@@ -83,6 +107,21 @@ the device address space.
 The IOMMUFD maintainers must decide whether the preferred kernel API is
 acceptable or whether the validation-only model is required. Either decision
 must be reflected in the ABI documentation before implementation.
+
+For this research prototype, the validation-only alternative is selected. The
+companion creates the IOAS mapping through the IOMMUFD UAPI. cpu-accel uses
+`vfio_pin_pages()` to pin the mapped pages and compares them page-for-page
+with the vmalloc pages backing the selected cpu-accel region. The mapping is
+accepted only if every page matches.
+
+This intentionally accepts the wider manager authority described above in
+exchange for using existing exported VFIO and IOMMUFD APIs and avoiding a new
+IOMMUFD kernel mapping API. It is a research-prototype tradeoff, not an
+upstream-ready design.
+
+The prototype checks page alignment, region size, direction, the one-GiB
+capability limit, and the exact address-space end before pinning. Pinning is
+chunked, and a partial admission failure unpins exactly the successful prefix.
 
 ## Device control profile
 
@@ -151,6 +190,32 @@ Descriptor release must be idempotent under manager death, worker failure,
 provider failure, and module teardown. The existing cpu-accel file-release
 fail-stop path is the owner of last resort.
 
+The first research-prototype implementation returns `-EOPNOTSUPP` for
+interrupt masking, quiesce, and reset. Domain activation therefore cannot
+succeed with this provider until a device-specific control profile supplies
+those operations.
+
+## Prototype implementation status
+
+The core adapter is implemented and covered by software gates:
+
+* VFIO device-cdev acquisition and registration release;
+* IOMMUFD context acquisition and same-context validation;
+* one-attachment-per-VFIO-device enforcement;
+* validation-only fixed-DMA admission with page-for-page region comparison;
+* generic mapping immutability while the domain is not idle;
+* strict checkpatch, focused userspace tool builds, `W=1` object builds, and a
+  full module build including modpost.
+
+The remaining gaps are deliberate:
+
+* no device-specific admission profile has been selected or validated;
+* interrupt, quiesce, reset, MMIO, and active-dataplane operations remain
+  unsupported;
+* the physical-device validation matrix has not been run;
+* the exported VFIO helper and wider manager-authority model are not
+  upstream-ready without subsystem review.
+
 ## Validation matrix
 
 | ID | Class | Scenario | Required result |
@@ -173,7 +238,9 @@ does not satisfy Phase 11.
 
 ## Review questions
 
-This design requires explicit maintainer review before code:
+The original design asked for explicit maintainer review before code. That
+gate is now bypassed for this research prototype, but the questions remain
+open engineering questions:
 
 1. What VFIO-core helper should export cdev-file to `struct vfio_device`
    acquisition and release?
@@ -189,6 +256,6 @@ This design requires explicit maintainer review before code:
 6. Which dedicated test device should be used for the first environment-gated
    matrix?
 
-No adapter code should be merged until these questions have maintainer
-answers and the ABI documentation agrees with the chosen mapping-creation
+No adapter code should be considered upstream-ready until these questions are
+answered and the ABI documentation agrees with the chosen mapping-creation
 model.

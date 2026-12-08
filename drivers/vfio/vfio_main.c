@@ -1507,6 +1507,30 @@ static struct vfio_device *vfio_device_from_file(struct file *file)
 }
 
 /**
+ * vfio_device_get_from_file - Acquire a VFIO device from a device cdev file
+ * @file: VFIO device cdev file
+ *
+ * Return the VFIO device with an extra registration reference, or ERR_PTR.
+ * The caller must release the reference with vfio_device_put_registration().
+ */
+struct vfio_device *vfio_device_get_from_file(struct file *file)
+{
+	struct vfio_device_file *df;
+	struct vfio_device *device;
+
+	if (file->f_op != &vfio_device_fops)
+		return ERR_PTR(-EBADFD);
+	df = file->private_data;
+	if (!df)
+		return ERR_PTR(-EBADFD);
+	device = df->device;
+	if (!vfio_device_try_get_registration(device))
+		return ERR_PTR(-ENODEV);
+	return device;
+}
+EXPORT_SYMBOL_GPL(vfio_device_get_from_file);
+
+/**
  * vfio_file_is_valid - True if the file is valid vfio file
  * @file: VFIO group file or VFIO device file
  */

@@ -3,7 +3,8 @@
 Date: 2026-12-08
 Branch: `codex/accelerator-v7.3-rebase`
 Base commit: `96538cf55a2c`
-Status: maintainer-review packet; no adapter implementation exists
+Status: historical maintainer-review packet; not sent; upstream review was
+	bypassed on 2026-12-08 for the research prototype
 
 ## Purpose
 
@@ -269,5 +270,5 @@ The six review questions are:
 6. Which dedicated test device should be used for the first
    environment-gated matrix?
 
-No adapter code exists. The full packet and detailed design are attached to
-this request.
+This historical packet predates the research-prototype implementation and was
+never sent.

@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 _Static_assert(sizeof(struct cpu_accel_spsc_queue) ==
@@ -167,6 +168,421 @@ static void test_invalid_domain_worker_escape(struct cpu_accel_handle *handle)
 			     EINVAL);
 }
 
+static void test_device_contract(struct cpu_accel_handle *handle)
+{
+	struct cpu_accel_device_attach attach = {
+		.iommufd = -1,
+		.device_fd = -1,
+		.provider = CPU_ACCEL_DEVICE_PROVIDER_MOCK,
+	};
+	struct cpu_accel_device_capabilities capabilities = {};
+	struct cpu_accel_device_status status = {};
+	struct cpu_accel_device_dma_map dma_map = {};
+	struct cpu_accel_device_mapping_ref mapping_ref = {};
+	struct cpu_accel_device_mapping_info mapping_info = {};
+	struct cpu_accel_device_mmio_map mmio_map = {};
+	struct cpu_accel_device_ref detach = {};
+	struct cpu_accel_region_create region_create = {
+		.size_bytes = 4096,
+		.permissions = CPU_ACCEL_REGION_PERM_BIDIRECTIONAL,
+		.numa_node = -1,
+	};
+	struct cpu_accel_region_ref region_ref = {};
+	void *region_mapping;
+	uint64_t device_epoch;
+	struct cpu_accel_abi_select select = {
+		.requested_abi = CPU_ACCEL_ABI_DOMAIN_VERSION,
+	};
+
+	if (cpu_accel_set_abi_version(handle, &select) < 0)
+		fail("select ABI 25 for device gating");
+	errno = 0;
+	expect_ioctl_failure("attach device without ABI 26",
+			     ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_ATTACH,
+				   &attach), EOPNOTSUPP);
+	select.requested_abi = CPU_ACCEL_ABI_VERSION;
+	if (cpu_accel_set_abi_version(handle, &select) < 0)
+		fail("select ABI 26 for device contract");
+
+	attach.flags = 1;
+	errno = 0;
+	expect_ioctl_failure("attach device with unknown flag",
+			     ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_ATTACH,
+				   &attach), EINVAL);
+	attach.flags = 0;
+	attach.reserved_words[0] = 1;
+	errno = 0;
+	expect_ioctl_failure("attach device with reserved word",
+			     ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_ATTACH,
+				   &attach), EINVAL);
+	attach.reserved_words[0] = 0;
+	attach.device_epoch = 1;
+	errno = 0;
+	expect_ioctl_failure("attach device with output epoch set",
+			     ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_ATTACH,
+				   &attach), EINVAL);
+	attach.device_epoch = 0;
+	attach.provider = UINT32_MAX;
+	errno = 0;
+	expect_ioctl_failure("attach device with invalid provider",
+			     ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_ATTACH,
+				   &attach), EINVAL);
+	attach.provider = CPU_ACCEL_DEVICE_PROVIDER_VFIO_IOMMUFD;
+	errno = 0;
+	expect_ioctl_failure("attach unimplemented VFIO provider",
+			     ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_ATTACH,
+				   &attach), EOPNOTSUPP);
+	attach.provider = CPU_ACCEL_DEVICE_PROVIDER_MOCK;
+	attach.iommufd = 0;
+	errno = 0;
+	expect_ioctl_failure("attach mock device with IOMMUFD",
+			     ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_ATTACH,
+				   &attach), EINVAL);
+	attach.iommufd = -1;
+
+	if (ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_ATTACH, &attach) < 0)
+		fail("attach mock device");
+	if (!attach.device_epoch) {
+		fprintf(stderr, "device epoch was not returned\n");
+		exit(1);
+	}
+	device_epoch = attach.device_epoch;
+	attach.device_epoch = 0;
+	errno = 0;
+	expect_ioctl_failure("attach second device",
+			     ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_ATTACH,
+				   &attach), EBUSY);
+	attach.device_epoch = device_epoch;
+
+	capabilities.device_epoch = attach.device_epoch;
+	capabilities.reserved = 1;
+	errno = 0;
+	expect_ioctl_failure("get device capabilities with reserved word",
+			     ioctl(handle->fd,
+				   CPU_ACCEL_IOC_DEVICE_GET_CAPABILITIES,
+				   &capabilities), EINVAL);
+	capabilities.reserved = 0;
+	capabilities.device_epoch = attach.device_epoch - 1;
+	errno = 0;
+	expect_ioctl_failure("get device capabilities with stale epoch",
+			     ioctl(handle->fd,
+				   CPU_ACCEL_IOC_DEVICE_GET_CAPABILITIES,
+				   &capabilities), EINVAL);
+	capabilities.device_epoch = attach.device_epoch;
+	capabilities.flags = 1;
+	errno = 0;
+	expect_ioctl_failure("get device capabilities with output flag set",
+			     ioctl(handle->fd,
+				   CPU_ACCEL_IOC_DEVICE_GET_CAPABILITIES,
+				   &capabilities), EINVAL);
+	capabilities.flags = 0;
+	if (ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_GET_CAPABILITIES,
+		  &capabilities) < 0)
+		fail("get mock device capabilities");
+	capabilities.device_epoch = attach.device_epoch - 1;
+	errno = 0;
+	expect_ioctl_failure("get device capabilities with stale epoch",
+			     ioctl(handle->fd,
+				   CPU_ACCEL_IOC_DEVICE_GET_CAPABILITIES,
+				   &capabilities), EINVAL);
+	capabilities.device_epoch = attach.device_epoch;
+	if (capabilities.provider != CPU_ACCEL_DEVICE_PROVIDER_MOCK ||
+	    capabilities.max_dma_mappings !=
+	    CPU_ACCEL_MAX_DEVICE_DMA_MAPPINGS ||
+	    capabilities.max_mmio_mappings ||
+	    capabilities.supported_dma_directions !=
+	    ((1U << CPU_ACCEL_DMA_DIRECTION_TO_DEVICE) |
+	     (1U << CPU_ACCEL_DMA_DIRECTION_FROM_DEVICE) |
+	     (1U << CPU_ACCEL_DMA_DIRECTION_BIDIRECTIONAL))) {
+		fprintf(stderr, "invalid mock device capabilities\n");
+		exit(1);
+	}
+
+	status.device_epoch = attach.device_epoch;
+	status.reserved_words[0] = 1;
+	errno = 0;
+	expect_ioctl_failure("get device status with reserved word",
+			     ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_STATUS,
+				   &status), EINVAL);
+	status.reserved_words[0] = 0;
+	if (ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_STATUS, &status) < 0)
+		fail("get mock device status");
+	if (status.provider != CPU_ACCEL_DEVICE_PROVIDER_MOCK ||
+	    status.state != CPU_ACCEL_DEVICE_STATE_ATTACHED ||
+	    status.dma_mapping_count || status.mmio_mapping_count) {
+		fprintf(stderr, "invalid initial mock device status\n");
+		exit(1);
+	}
+
+	dma_map.device_epoch = attach.device_epoch;
+	dma_map.region_id = 1;
+	dma_map.direction = CPU_ACCEL_DMA_DIRECTION_BIDIRECTIONAL + 1;
+	errno = 0;
+	expect_ioctl_failure("map DMA with invalid direction",
+			     ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_DMA_MAP,
+				   &dma_map), EINVAL);
+	dma_map.direction = CPU_ACCEL_DMA_DIRECTION_BIDIRECTIONAL;
+	dma_map.flags = 1;
+	errno = 0;
+	expect_ioctl_failure("map DMA with unknown flag",
+			     ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_DMA_MAP,
+				   &dma_map), EINVAL);
+	dma_map.flags = 0;
+	dma_map.region_id = UINT32_MAX;
+	errno = 0;
+	expect_ioctl_failure("map DMA with invalid region",
+			     ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_DMA_MAP,
+				   &dma_map), ENOENT);
+
+	if (cpu_accel_region_create(handle, &region_create) < 0)
+		fail("create DMA-test region");
+	region_mapping = cpu_accel_region_mmap(handle, &region_create, true);
+	if (region_mapping == MAP_FAILED)
+		fail("map DMA-test region");
+	region_ref.region_id = region_create.region_id;
+	region_ref.epoch = region_create.epoch;
+	if (cpu_accel_region_attach(handle, &region_ref) < 0)
+		fail("attach DMA-test region");
+
+	dma_map.region_id = region_create.region_id;
+	dma_map.iova = capabilities.iova_start;
+	if (ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_DMA_MAP, &dma_map) < 0)
+		fail("map DMA-test region");
+	if (!dma_map.mapping_id) {
+		fprintf(stderr, "DMA mapping ID was not returned\n");
+		exit(1);
+	}
+
+	mapping_info.device_epoch = attach.device_epoch;
+	mapping_info.mapping_id = dma_map.mapping_id;
+	if (ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_MAPPING_INFO,
+		  &mapping_info) < 0)
+		fail("get DMA mapping info");
+	if (mapping_info.mapping_type != CPU_ACCEL_DEVICE_MAPPING_DMA ||
+	    mapping_info.mapping_state != CPU_ACCEL_DEVICE_MAPPING_MAPPED ||
+	    mapping_info.direction != dma_map.direction ||
+	    mapping_info.region_id != region_create.region_id ||
+	    mapping_info.iova != dma_map.iova ||
+	    mapping_info.size_bytes != region_create.size_bytes) {
+		fprintf(stderr, "invalid DMA mapping info\n");
+		exit(1);
+	}
+	if (ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_STATUS, &status) < 0)
+		fail("get prepared device status");
+	if (status.state != CPU_ACCEL_DEVICE_STATE_PREPARED ||
+	    status.dma_mapping_count != 1) {
+		fprintf(stderr, "invalid prepared device status\n");
+		exit(1);
+	}
+
+	dma_map.mapping_id = 0;
+	dma_map.iova += capabilities.iova_alignment;
+	errno = 0;
+	expect_ioctl_failure("map DMA region twice",
+			     ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_DMA_MAP,
+				   &dma_map), EINVAL);
+	dma_map.iova = capabilities.iova_start;
+	dma_map.mapping_id = mapping_info.mapping_id;
+
+	errno = 0;
+	expect_ioctl_failure("detach mapped DMA-test region",
+			     cpu_accel_region_detach(handle, &region_ref),
+			     EBUSY);
+
+	mapping_ref.device_epoch = attach.device_epoch;
+	mapping_ref.mapping_id = dma_map.mapping_id;
+	if (ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_DMA_UNMAP,
+		  &mapping_ref) < 0)
+		fail("unmap DMA-test region");
+	mapping_info.mapping_id = dma_map.mapping_id;
+	if (ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_MAPPING_INFO,
+		  &mapping_info) < 0)
+		fail("get removed DMA mapping info");
+	if (mapping_info.mapping_state !=
+	    CPU_ACCEL_DEVICE_MAPPING_REMOVED) {
+		fprintf(stderr, "DMA mapping was not marked removed\n");
+		exit(1);
+	}
+	if (ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_STATUS, &status) < 0)
+		fail("get unmapped device status");
+	if (status.dma_mapping_count) {
+		fprintf(stderr, "removed DMA mapping remained live\n");
+		exit(1);
+	}
+
+	mapping_ref.mapping_id = 1;
+	mapping_ref.flags = 1;
+	errno = 0;
+	expect_ioctl_failure("unmap DMA with unknown flag",
+			     ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_DMA_UNMAP,
+				   &mapping_ref), EINVAL);
+	mapping_ref.flags = 0;
+	errno = 0;
+	expect_ioctl_failure("unmap removed DMA mapping",
+			     ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_DMA_UNMAP,
+				   &mapping_ref), EALREADY);
+
+	mmio_map.device_epoch = attach.device_epoch;
+	errno = 0;
+	expect_ioctl_failure("map unsupported mock MMIO",
+			     ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_MMIO_MAP,
+				   &mmio_map), EOPNOTSUPP);
+
+	mapping_info.device_epoch = attach.device_epoch;
+	mapping_info.mapping_id = 1;
+	mapping_info.reserved_words[0] = 1;
+	errno = 0;
+	expect_ioctl_failure("get mapping info with reserved word",
+			     ioctl(handle->fd,
+				   CPU_ACCEL_IOC_DEVICE_MAPPING_INFO,
+				   &mapping_info), EINVAL);
+	mapping_info.reserved_words[0] = 0;
+	mapping_info.mapping_id = 2;
+	errno = 0;
+	expect_ioctl_failure("get missing mapping info",
+			     ioctl(handle->fd,
+				   CPU_ACCEL_IOC_DEVICE_MAPPING_INFO,
+				   &mapping_info), ENOENT);
+
+	detach.device_epoch = attach.device_epoch;
+	detach.flags = 1;
+	errno = 0;
+	expect_ioctl_failure("detach device with unknown flag",
+			     ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_DETACH,
+				   &detach), EINVAL);
+	detach.flags = 0;
+	detach.reserved = 1;
+	errno = 0;
+	expect_ioctl_failure("detach device with reserved word",
+			     ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_DETACH,
+				   &detach), EINVAL);
+	detach.reserved = 0;
+	detach.device_epoch = attach.device_epoch + 1;
+	errno = 0;
+	expect_ioctl_failure("detach device with stale epoch",
+			     ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_DETACH,
+				   &detach), EINVAL);
+	detach.device_epoch = attach.device_epoch;
+	if (ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_DETACH, &detach) < 0)
+		fail("detach mock device");
+	if (cpu_accel_region_detach(handle, &region_ref) < 0)
+		fail("detach DMA-test region");
+	if (munmap(region_mapping, region_create.size_bytes) < 0)
+		fail("unmap DMA-test region");
+	if (cpu_accel_region_destroy(handle, &region_ref) < 0)
+		fail("destroy DMA-test region");
+
+	capabilities.device_epoch = attach.device_epoch;
+	errno = 0;
+	expect_ioctl_failure("get capabilities after detach",
+			     ioctl(handle->fd,
+				   CPU_ACCEL_IOC_DEVICE_GET_CAPABILITIES,
+				   &capabilities), ENOENT);
+}
+
+static void test_device_mapping_limits(struct cpu_accel_handle *handle)
+{
+	const unsigned int region_count =
+		CPU_ACCEL_MAX_DEVICE_DMA_MAPPINGS + 1;
+	struct cpu_accel_region_create regions[
+		CPU_ACCEL_MAX_DEVICE_DMA_MAPPINGS + 1] = {};
+	struct cpu_accel_region_ref refs[
+		CPU_ACCEL_MAX_DEVICE_DMA_MAPPINGS + 1] = {};
+	void *region_mappings[CPU_ACCEL_MAX_DEVICE_DMA_MAPPINGS + 1] = {};
+	struct cpu_accel_device_attach attach = {
+		.iommufd = -1,
+		.device_fd = -1,
+		.provider = CPU_ACCEL_DEVICE_PROVIDER_MOCK,
+	};
+	struct cpu_accel_device_capabilities capabilities = {};
+	struct cpu_accel_device_dma_map dma_map = {};
+	struct cpu_accel_device_status status = {};
+	struct cpu_accel_device_mapping_ref mapping_ref = {};
+	struct cpu_accel_device_ref detach = {};
+	uint32_t mapping_ids[CPU_ACCEL_MAX_DEVICE_DMA_MAPPINGS];
+	unsigned int index;
+
+	for (index = 0; index < region_count; index++) {
+		regions[index] = (struct cpu_accel_region_create){
+			.size_bytes = 4096,
+			.permissions = CPU_ACCEL_REGION_PERM_BIDIRECTIONAL,
+			.numa_node = -1,
+		};
+		if (cpu_accel_region_create(handle, &regions[index]) < 0)
+			fail("create DMA mapping-limit region");
+		region_mappings[index] =
+			cpu_accel_region_mmap(handle, &regions[index], true);
+		if (region_mappings[index] == MAP_FAILED)
+			fail("map DMA mapping-limit region");
+		refs[index].region_id = regions[index].region_id;
+		refs[index].epoch = regions[index].epoch;
+		if (cpu_accel_region_attach(handle, &refs[index]) < 0)
+			fail("attach DMA mapping-limit region");
+	}
+
+	if (ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_ATTACH, &attach) < 0)
+		fail("attach mapping-limit device");
+	capabilities.device_epoch = attach.device_epoch;
+	if (ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_GET_CAPABILITIES,
+		  &capabilities) < 0)
+		fail("get mapping-limit device capabilities");
+
+	dma_map.device_epoch = attach.device_epoch;
+	dma_map.direction = CPU_ACCEL_DMA_DIRECTION_BIDIRECTIONAL;
+	for (index = 0; index < region_count; index++) {
+		dma_map.mapping_id = 0;
+		dma_map.region_id = regions[index].region_id;
+		dma_map.iova = capabilities.iova_start +
+			       index * capabilities.iova_alignment;
+		errno = 0;
+		if (index < CPU_ACCEL_MAX_DEVICE_DMA_MAPPINGS) {
+			if (ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_DMA_MAP,
+				  &dma_map) < 0)
+				fail("map DMA mapping-limit region");
+			if (!dma_map.mapping_id) {
+				fprintf(stderr,
+					"DMA mapping-limit mapping ID was not returned\n");
+				exit(1);
+			}
+			mapping_ids[index] = dma_map.mapping_id;
+		} else {
+			expect_ioctl_failure("exceed DMA mapping limit",
+					     ioctl(handle->fd,
+						   CPU_ACCEL_IOC_DEVICE_DMA_MAP,
+						   &dma_map), EBUSY);
+		}
+	}
+
+	status.device_epoch = attach.device_epoch;
+	if (ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_STATUS, &status) < 0)
+		fail("get mapping-limit device status");
+	if (status.dma_mapping_count != CPU_ACCEL_MAX_DEVICE_DMA_MAPPINGS) {
+		fprintf(stderr, "invalid DMA mapping-limit count\n");
+		exit(1);
+	}
+
+	mapping_ref.device_epoch = attach.device_epoch;
+	for (index = 0; index < CPU_ACCEL_MAX_DEVICE_DMA_MAPPINGS; index++) {
+		mapping_ref.mapping_id = mapping_ids[index];
+		if (ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_DMA_UNMAP,
+			  &mapping_ref) < 0)
+			fail("unmap DMA mapping-limit region");
+	}
+
+	detach.device_epoch = attach.device_epoch;
+	if (ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_DETACH, &detach) < 0)
+		fail("detach mapping-limit device");
+	for (index = 0; index < region_count; index++) {
+		if (cpu_accel_region_detach(handle, &refs[index]) < 0)
+			fail("detach DMA mapping-limit region");
+		if (munmap(region_mappings[index],
+			   regions[index].size_bytes) < 0)
+			fail("unmap DMA mapping-limit region");
+		if (cpu_accel_region_destroy(handle, &refs[index]) < 0)
+			fail("destroy DMA mapping-limit region");
+	}
+}
+
 static void test_invalid_abi_selection(struct cpu_accel_handle *handle)
 {
 	struct cpu_accel_abi_select select = {
@@ -289,7 +705,7 @@ int main(void)
 	test_invalid_abi_selection(&handle);
 	{
 		struct cpu_accel_abi_select select = {
-			.requested_abi = CPU_ACCEL_ABI_VERSION - 1,
+			.requested_abi = CPU_ACCEL_ABI_DOMAIN_VERSION - 1,
 		};
 
 		if (cpu_accel_set_abi_version(&handle, &select) < 0)
@@ -302,10 +718,12 @@ int main(void)
 		};
 
 		if (cpu_accel_set_abi_version(&handle, &select) < 0)
-			fail("select ABI 25 for domain contract");
+			fail("select ABI 26 for domain contract");
 	}
 	test_invalid_domain_config(&handle, cpu);
 	test_invalid_domain_worker_escape(&handle);
+	test_device_contract(&handle);
+	test_device_mapping_limits(&handle);
 	test_invalid_region(&handle);
 	test_unknown_ioctl(&handle);
 	test_arch_telemetry(&handle);

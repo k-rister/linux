@@ -337,6 +337,8 @@ static u64 cpu_accel_counter_delta(u64 end, u64 start)
 }
 
 #define CPU_ACCEL_MAX_REGIONS		64U
+#define CPU_ACCEL_DEVICE_MOCK_IOVA_START	(1ULL << 30)
+#define CPU_ACCEL_DEVICE_MOCK_IOVA_END	((1ULL << 40) - 1)
 
 struct cpu_accel_region_vma {
 	struct cpu_accel_region *region;
@@ -356,6 +358,36 @@ struct cpu_accel_region {
 	atomic_t owner_mappings;
 	int numa_node;
 	u8 state;
+	bool attached;
+};
+
+struct cpu_accel_device_mapping {
+	u64 iova;
+	u64 size_bytes;
+	u64 mmap_token;
+	u32 mapping_id;
+	u32 mapping_type;
+	u32 mapping_state;
+	u32 direction;
+	u32 region_id;
+	u32 bar_index;
+	u32 worker_index;
+	bool present;
+	bool live;
+};
+
+struct cpu_accel_device_attachment {
+	struct cpu_accel_device_mapping mappings[
+		CPU_ACCEL_MAX_DEVICE_DMA_MAPPINGS +
+		CPU_ACCEL_MAX_DEVICE_MMIO_MAPPINGS];
+	u64 epoch;
+	u64 attach_ns;
+	u64 prepare_ns;
+	u64 active_ns;
+	u64 terminal_ns;
+	u32 provider;
+	u32 state;
+	int result;
 	bool attached;
 };
 
@@ -439,6 +471,7 @@ struct cpu_accel_device {
 	struct cpu_accel_region *queue_regions[CPU_ACCEL_MAX_SPSC_QUEUES];
 	struct cpu_accel_region *regions[CPU_ACCEL_MAX_REGIONS];
 	struct cpu_accel_region *attached_regions[CPU_ACCEL_MAX_REGIONS];
+	struct cpu_accel_device_attachment device;
 	atomic_t opened;
 	atomic_t domain_joined;
 	atomic_t domain_active;
@@ -457,6 +490,10 @@ static struct cpu_accel_device cpu_accel;
 static struct cpu_accel_worker cpu_accel_workers[CPU_ACCEL_MAX_WORKERS];
 static atomic64_t cpu_accel_region_token_sequence = ATOMIC64_INIT(0);
 static atomic64_t cpu_accel_worker_token_sequence = ATOMIC64_INIT(0);
+static atomic64_t cpu_accel_device_epoch_sequence = ATOMIC64_INIT(0);
+
+static bool cpu_accel_device_region_mapped(struct cpu_accel_device *dev,
+					   u32 region_id);
 static u64 cpu_accel_max_region_bytes = 1ULL << 30;
 static u64 cpu_accel_max_total_region_bytes = 1ULL << 32;
 static unsigned int cpu_accel_max_region_count = CPU_ACCEL_MAX_REGIONS;
@@ -1144,7 +1181,7 @@ static int cpu_accel_region_create_locked(struct cpu_accel_device *dev,
 	    (create->region_type != CPU_ACCEL_REGION_TYPE_WORKLOAD &&
 	     create->region_type != CPU_ACCEL_REGION_TYPE_SPSC_QUEUE) ||
 	    (create->region_type == CPU_ACCEL_REGION_TYPE_SPSC_QUEUE &&
-	     dev->selected_abi != CPU_ACCEL_ABI_VERSION))
+	     dev->selected_abi < CPU_ACCEL_ABI_DOMAIN_VERSION))
 		return -EINVAL;
 	if (create->numa_node != NUMA_NO_NODE &&
 	    (create->numa_node < 0 || create->numa_node >= MAX_NUMNODES ||
@@ -1259,6 +1296,8 @@ static int cpu_accel_region_detach_locked(struct cpu_accel_device *dev,
 
 	if (!cpu_accel_region_control_idle_locked(dev) || ref->reserved)
 		return -EINVAL;
+	if (cpu_accel_device_region_mapped(dev, ref->region_id))
+		return -EBUSY;
 	mutex_lock(&dev->region_lock);
 	region = cpu_accel_region_find(dev, ref->region_id);
 	if (!region || !region->attached || ref->epoch != region->epoch ||
@@ -1282,6 +1321,8 @@ static int cpu_accel_region_destroy_locked(struct cpu_accel_device *dev,
 
 	if (!cpu_accel_region_control_idle_locked(dev) || ref->reserved)
 		return -EINVAL;
+	if (cpu_accel_device_region_mapped(dev, ref->region_id))
+		return -EBUSY;
 	mutex_lock(&dev->region_lock);
 	region = cpu_accel_region_find(dev, ref->region_id);
 	if (!region) {
@@ -1330,6 +1371,412 @@ static int cpu_accel_region_info_locked(struct cpu_accel_device *dev,
 	info->mmap_token = region->token;
 	info->epoch = region->epoch;
 	mutex_unlock(&dev->region_lock);
+	return 0;
+}
+
+static bool cpu_accel_device_region_mapped(struct cpu_accel_device *dev,
+					   u32 region_id)
+{
+	unsigned int index;
+
+	if (!dev->device.attached)
+		return false;
+	for (index = 0; index < ARRAY_SIZE(dev->device.mappings); index++) {
+		const struct cpu_accel_device_mapping *mapping =
+			&dev->device.mappings[index];
+
+		if (mapping->present && mapping->live &&
+		    mapping->mapping_type == CPU_ACCEL_DEVICE_MAPPING_DMA &&
+		    mapping->region_id == region_id)
+			return true;
+	}
+	return false;
+}
+
+static void cpu_accel_device_clear(struct cpu_accel_device *dev)
+{
+	if (!dev->device.attached)
+		return;
+	memset(&dev->device, 0, sizeof(dev->device));
+}
+
+static int cpu_accel_device_check(struct cpu_accel_device *dev, u64 epoch)
+{
+	if (dev->selected_abi != CPU_ACCEL_ABI_VERSION)
+		return -EOPNOTSUPP;
+	if (current->mm != dev->companion_mm)
+		return -EACCES;
+	if (!dev->device.attached)
+		return -ENOENT;
+	if (!epoch || epoch != dev->device.epoch)
+		return -EINVAL;
+	return 0;
+}
+
+static bool cpu_accel_device_domain_idle(struct cpu_accel_device *dev)
+{
+	return READ_ONCE(dev->shared->state) == CPU_ACCEL_STATE_IDLE &&
+		!dev->domain_running &&
+		!atomic_read(&dev->domain_joined) &&
+		!atomic_read(&dev->domain_active);
+}
+
+static int cpu_accel_device_attach(struct cpu_accel_device *dev,
+				   struct cpu_accel_device_attach *attach)
+{
+	u64 epoch;
+	unsigned int index;
+
+	if (dev->selected_abi != CPU_ACCEL_ABI_VERSION)
+		return -EOPNOTSUPP;
+	if (current->mm != dev->companion_mm)
+		return -EACCES;
+	if (attach->flags || attach->device_epoch)
+		return -EINVAL;
+	for (index = 0; index < ARRAY_SIZE(attach->reserved_words); index++) {
+		if (attach->reserved_words[index])
+			return -EINVAL;
+	}
+	if (attach->provider > CPU_ACCEL_DEVICE_PROVIDER_VFIO_IOMMUFD)
+		return -EINVAL;
+	if (attach->provider != CPU_ACCEL_DEVICE_PROVIDER_MOCK)
+		return -EOPNOTSUPP;
+	if (attach->iommufd != -1 || attach->device_fd != -1)
+		return -EINVAL;
+	if (dev->device.attached)
+		return -EBUSY;
+	if (!cpu_accel_device_domain_idle(dev))
+		return -EBUSY;
+
+	epoch = atomic64_inc_return(&cpu_accel_device_epoch_sequence);
+	if (!epoch)
+		epoch = atomic64_inc_return(&cpu_accel_device_epoch_sequence);
+	dev->device.attached = true;
+	dev->device.provider = attach->provider;
+	dev->device.state = CPU_ACCEL_DEVICE_STATE_ATTACHED;
+	dev->device.result = 0;
+	dev->device.epoch = epoch;
+	dev->device.attach_ns = ktime_get_ns();
+	attach->device_epoch = epoch;
+	return 0;
+}
+
+static int cpu_accel_device_detach(struct cpu_accel_device *dev,
+				   const struct cpu_accel_device_ref *ref)
+{
+	int ret;
+
+	ret = cpu_accel_device_check(dev, ref->device_epoch);
+	if (ret)
+		return ret;
+	if (ref->flags || ref->reserved)
+		return -EINVAL;
+	if (dev->device.state == CPU_ACCEL_DEVICE_STATE_ACTIVE ||
+	    dev->device.state == CPU_ACCEL_DEVICE_STATE_QUIESCING)
+		return -EBUSY;
+	if (!cpu_accel_device_domain_idle(dev))
+		return -EBUSY;
+	cpu_accel_device_clear(dev);
+	return 0;
+}
+
+static void cpu_accel_device_fill_capabilities(
+		struct cpu_accel_device *dev,
+		struct cpu_accel_device_capabilities *capabilities)
+{
+	*capabilities = (struct cpu_accel_device_capabilities){
+		.device_epoch = dev->device.epoch,
+		.iova_start = CPU_ACCEL_DEVICE_MOCK_IOVA_START,
+		.iova_end = CPU_ACCEL_DEVICE_MOCK_IOVA_END,
+		.iova_alignment = PAGE_SIZE,
+		.max_dma_mapping_bytes = 1ULL << 30,
+		.max_mmio_mapping_bytes = 0,
+		.provider = CPU_ACCEL_DEVICE_PROVIDER_MOCK,
+		.max_dma_mappings = CPU_ACCEL_MAX_DEVICE_DMA_MAPPINGS,
+		.max_mmio_mappings = 0,
+		.supported_dma_directions =
+			(1U << CPU_ACCEL_DMA_DIRECTION_TO_DEVICE) |
+			(1U << CPU_ACCEL_DMA_DIRECTION_FROM_DEVICE) |
+			(1U << CPU_ACCEL_DMA_DIRECTION_BIDIRECTIONAL),
+		.max_bar_index = 0,
+	};
+}
+
+static u32 cpu_accel_device_supported_directions(
+		struct cpu_accel_device *dev)
+{
+	(void)dev;
+	return (1U << CPU_ACCEL_DMA_DIRECTION_TO_DEVICE) |
+		(1U << CPU_ACCEL_DMA_DIRECTION_FROM_DEVICE) |
+		(1U << CPU_ACCEL_DMA_DIRECTION_BIDIRECTIONAL);
+}
+
+static u64 cpu_accel_device_max_dma_bytes(struct cpu_accel_device *dev)
+{
+	(void)dev;
+	return 1ULL << 30;
+}
+
+static int cpu_accel_device_get_capabilities(
+		struct cpu_accel_device *dev,
+		struct cpu_accel_device_capabilities *capabilities)
+{
+	unsigned int index;
+	int ret;
+
+	ret = cpu_accel_device_check(dev, capabilities->device_epoch);
+	if (ret)
+		return ret;
+	if (capabilities->reserved || capabilities->flags)
+		return -EINVAL;
+	for (index = 0; index < ARRAY_SIZE(capabilities->reserved_words);
+	     index++) {
+		if (capabilities->reserved_words[index])
+			return -EINVAL;
+	}
+	cpu_accel_device_fill_capabilities(dev, capabilities);
+	return 0;
+}
+
+static bool cpu_accel_device_iova_overlaps(
+		const struct cpu_accel_device_mapping *mapping,
+		u64 iova, u64 size_bytes)
+{
+	u64 mapping_end;
+	u64 new_end;
+
+	if (mapping->iova > U64_MAX - mapping->size_bytes + 1)
+		return true;
+	if (iova > U64_MAX - size_bytes + 1)
+		return true;
+	mapping_end = mapping->iova + mapping->size_bytes;
+	new_end = iova + size_bytes;
+	return mapping->iova < new_end && iova < mapping_end;
+}
+
+static int cpu_accel_device_dma_map(struct cpu_accel_device *dev,
+				    struct cpu_accel_device_dma_map *map)
+{
+	struct cpu_accel_device_mapping *mapping = NULL;
+	struct cpu_accel_region *region;
+	unsigned int dma_mapping_count = 0;
+	unsigned int index;
+	int ret;
+
+	ret = cpu_accel_device_check(dev, map->device_epoch);
+	if (ret)
+		return ret;
+	if (map->flags || map->mapping_id)
+		return -EINVAL;
+	for (index = 0; index < ARRAY_SIZE(map->reserved_words); index++) {
+		if (map->reserved_words[index])
+			return -EINVAL;
+	}
+	if (!cpu_accel_device_domain_idle(dev))
+		return -EBUSY;
+	if (map->direction > CPU_ACCEL_DMA_DIRECTION_BIDIRECTIONAL ||
+	    !(cpu_accel_device_supported_directions(dev) &
+	      (1U << map->direction)))
+		return -EINVAL;
+	if (!map->region_id || map->region_id > CPU_ACCEL_MAX_REGIONS)
+		return -ENOENT;
+
+	mutex_lock(&dev->region_lock);
+	region = cpu_accel_region_find(dev, map->region_id);
+	if (!region) {
+		mutex_unlock(&dev->region_lock);
+		return -ENOENT;
+	}
+	if (region->type != CPU_ACCEL_REGION_TYPE_WORKLOAD ||
+	    !region->attached ||
+	    region->state != CPU_ACCEL_REGION_ATTACHED ||
+	    atomic_read(&region->manager_mappings) != 1) {
+		mutex_unlock(&dev->region_lock);
+		return -EINVAL;
+	}
+	if (region->bytes > cpu_accel_device_max_dma_bytes(dev)) {
+		mutex_unlock(&dev->region_lock);
+		return -EINVAL;
+	}
+	mutex_unlock(&dev->region_lock);
+
+	if (map->iova & (PAGE_SIZE - 1))
+		return -EINVAL;
+	if (map->iova < CPU_ACCEL_DEVICE_MOCK_IOVA_START ||
+	    map->iova > CPU_ACCEL_DEVICE_MOCK_IOVA_END ||
+	    region->bytes >
+	    CPU_ACCEL_DEVICE_MOCK_IOVA_END - map->iova + 1)
+		return -EINVAL;
+
+	for (index = 0; index < ARRAY_SIZE(dev->device.mappings); index++) {
+		struct cpu_accel_device_mapping *candidate =
+			&dev->device.mappings[index];
+
+		if (candidate->live &&
+		    candidate->mapping_type == CPU_ACCEL_DEVICE_MAPPING_DMA) {
+			dma_mapping_count++;
+			if (candidate->region_id == map->region_id)
+				return -EINVAL;
+			if (cpu_accel_device_iova_overlaps(candidate,
+							   map->iova,
+							   region->bytes))
+				return -EINVAL;
+		}
+		if (!mapping && !candidate->live)
+			mapping = candidate;
+	}
+	if (dma_mapping_count >= CPU_ACCEL_MAX_DEVICE_DMA_MAPPINGS)
+		return -EBUSY;
+	if (!mapping)
+		return -EBUSY;
+
+	mapping->iova = map->iova;
+	mapping->size_bytes = region->bytes;
+	mapping->mapping_id = mapping - dev->device.mappings + 1;
+	mapping->mapping_type = CPU_ACCEL_DEVICE_MAPPING_DMA;
+	mapping->mapping_state = CPU_ACCEL_DEVICE_MAPPING_MAPPED;
+	mapping->direction = map->direction;
+	mapping->region_id = map->region_id;
+	mapping->present = true;
+	mapping->live = true;
+	map->mapping_id = mapping->mapping_id;
+
+	if (dev->device.state == CPU_ACCEL_DEVICE_STATE_ATTACHED) {
+		dev->device.state = CPU_ACCEL_DEVICE_STATE_PREPARED;
+		dev->device.prepare_ns = ktime_get_ns();
+	}
+	return 0;
+}
+
+static int cpu_accel_device_mapping_unmap(
+		struct cpu_accel_device *dev,
+		const struct cpu_accel_device_mapping_ref *ref,
+		u32 mapping_type)
+{
+	struct cpu_accel_device_mapping *mapping;
+	int ret;
+
+	ret = cpu_accel_device_check(dev, ref->device_epoch);
+	if (ret)
+		return ret;
+	if (ref->flags)
+		return -EINVAL;
+	if (!ref->mapping_id ||
+	    ref->mapping_id > ARRAY_SIZE(dev->device.mappings))
+		return -ENOENT;
+
+	mapping = &dev->device.mappings[ref->mapping_id - 1];
+	if (!mapping->present)
+		return -ENOENT;
+	if (mapping->mapping_type != mapping_type)
+		return -EINVAL;
+	if (!mapping->live)
+		return -EALREADY;
+	if (!cpu_accel_device_domain_idle(dev))
+		return -EBUSY;
+
+	mapping->mapping_state = CPU_ACCEL_DEVICE_MAPPING_REMOVED;
+	mapping->live = false;
+	return 0;
+}
+
+static int cpu_accel_device_mmio_map(struct cpu_accel_device *dev,
+				     struct cpu_accel_device_mmio_map *map)
+{
+	unsigned int index;
+	int ret;
+
+	ret = cpu_accel_device_check(dev, map->device_epoch);
+	if (ret)
+		return ret;
+	if (map->flags || map->mapping_id || map->mmap_token)
+		return -EINVAL;
+	for (index = 0; index < ARRAY_SIZE(map->reserved_words); index++) {
+		if (map->reserved_words[index])
+			return -EINVAL;
+	}
+	return -EOPNOTSUPP;
+}
+
+static int cpu_accel_device_mapping_info(
+		struct cpu_accel_device *dev,
+		struct cpu_accel_device_mapping_info *info)
+{
+	const struct cpu_accel_device_mapping *mapping;
+	unsigned int index;
+	int ret;
+
+	ret = cpu_accel_device_check(dev, info->device_epoch);
+	if (ret)
+		return ret;
+	for (index = 0; index < ARRAY_SIZE(info->reserved_words); index++) {
+		if (info->reserved_words[index])
+			return -EINVAL;
+	}
+	if (!info->mapping_id ||
+	    info->mapping_id > ARRAY_SIZE(dev->device.mappings))
+		return -ENOENT;
+
+	mapping = &dev->device.mappings[info->mapping_id - 1];
+	if (!mapping->present)
+		return -ENOENT;
+
+	*info = (struct cpu_accel_device_mapping_info){
+		.device_epoch = dev->device.epoch,
+		.iova = mapping->iova,
+		.size_bytes = mapping->size_bytes,
+		.mmap_token = mapping->mmap_token,
+		.mapping_id = mapping->mapping_id,
+		.mapping_type = mapping->mapping_type,
+		.mapping_state = mapping->mapping_state,
+		.direction = mapping->direction,
+		.region_id = mapping->region_id,
+		.bar_index = mapping->bar_index,
+		.worker_index = mapping->worker_index,
+	};
+	return 0;
+}
+
+static int cpu_accel_device_status(struct cpu_accel_device *dev,
+				   struct cpu_accel_device_status *status)
+{
+	unsigned int dma_mappings = 0;
+	unsigned int mmio_mappings = 0;
+	unsigned int index;
+	int ret;
+
+	ret = cpu_accel_device_check(dev, status->device_epoch);
+	if (ret)
+		return ret;
+	if (status->reserved)
+		return -EINVAL;
+	for (index = 0; index < ARRAY_SIZE(status->reserved_words); index++) {
+		if (status->reserved_words[index])
+			return -EINVAL;
+	}
+	for (index = 0; index < ARRAY_SIZE(dev->device.mappings); index++) {
+		const struct cpu_accel_device_mapping *mapping =
+			&dev->device.mappings[index];
+
+		if (!mapping->live)
+			continue;
+		if (mapping->mapping_type == CPU_ACCEL_DEVICE_MAPPING_DMA)
+			dma_mappings++;
+		else
+			mmio_mappings++;
+	}
+	*status = (struct cpu_accel_device_status){
+		.device_epoch = dev->device.epoch,
+		.attach_ns = dev->device.attach_ns,
+		.prepare_ns = dev->device.prepare_ns,
+		.active_ns = dev->device.active_ns,
+		.terminal_ns = dev->device.terminal_ns,
+		.provider = dev->device.provider,
+		.state = dev->device.state,
+		.dma_mapping_count = dma_mappings,
+		.mmio_mapping_count = mmio_mappings,
+		.result = dev->device.result,
+	};
 	return 0;
 }
 
@@ -2806,6 +3253,7 @@ static int cpu_accel_release(struct inode *inode, struct file *file)
 			       ret);
 	}
 	if (!atomic_read(&dev->domain_active)) {
+		cpu_accel_device_clear(dev);
 		cpu_accel_regions_release(dev);
 		dev->configured = false;
 	}
@@ -2829,7 +3277,7 @@ static int cpu_accel_mmap(struct file *file, struct vm_area_struct *vma)
 	int ret;
 
 	manager = current->mm == dev->companion_mm;
-	if ((manager || dev->selected_abi < CPU_ACCEL_ABI_VERSION) &&
+	if ((manager || dev->selected_abi < CPU_ACCEL_ABI_DOMAIN_VERSION) &&
 	    (READ_ONCE(dev->shared->state) == CPU_ACCEL_STATE_READY ||
 	     READ_ONCE(dev->shared->state) == CPU_ACCEL_STATE_RUNNING))
 		return -EBUSY;
@@ -2852,8 +3300,8 @@ static int cpu_accel_mmap(struct file *file, struct vm_area_struct *vma)
 		return ret;
 	}
 
-	if (size == CPU_ACCEL_MAP_SIZE && dev->selected_abi ==
-	    CPU_ACCEL_ABI_VERSION) {
+	if (size == CPU_ACCEL_MAP_SIZE &&
+	    dev->selected_abi >= CPU_ACCEL_ABI_DOMAIN_VERSION) {
 		struct cpu_accel_worker *worker = NULL;
 
 		if ((vma->vm_flags & (VM_EXEC | VM_WRITE)) ||
@@ -3287,7 +3735,7 @@ static int cpu_accel_domain_queue_config_locked(
 	unsigned int index;
 	int ret = 0;
 
-	if (dev->selected_abi != CPU_ACCEL_ABI_VERSION ||
+	if (dev->selected_abi < CPU_ACCEL_ABI_DOMAIN_VERSION ||
 	    current->mm != dev->companion_mm || !dev->configured ||
 	    dev->queue_configured ||
 	    READ_ONCE(dev->shared->state) != CPU_ACCEL_STATE_IDLE ||
@@ -3388,7 +3836,7 @@ static int cpu_accel_domain_config_locked(struct cpu_accel_device *dev,
 	unsigned int index;
 	int ret;
 
-	if (dev->selected_abi != CPU_ACCEL_ABI_VERSION ||
+	if (dev->selected_abi < CPU_ACCEL_ABI_DOMAIN_VERSION ||
 	    current->mm != dev->companion_mm)
 		return -EOPNOTSUPP;
 	if (dev->configured || READ_ONCE(dev->shared->state) ==
@@ -3493,8 +3941,11 @@ static int cpu_accel_domain_start_locked(struct cpu_accel_device *dev)
 	unsigned int current_cpu;
 	int ret;
 
-	if (dev->selected_abi != CPU_ACCEL_ABI_VERSION || !dev->configured)
+	if (dev->selected_abi < CPU_ACCEL_ABI_DOMAIN_VERSION ||
+	    !dev->configured)
 		return -EOPNOTSUPP;
+	if (dev->device.attached)
+		return -EBUSY;
 	if (READ_ONCE(dev->shared->state) == CPU_ACCEL_STATE_READY ||
 	    READ_ONCE(dev->shared->state) == CPU_ACCEL_STATE_RUNNING)
 		return -EBUSY;
@@ -3753,13 +4204,15 @@ static int cpu_accel_domain_worker_join_locked(
 	unsigned int index;
 	int ret;
 
-	if (dev->selected_abi != CPU_ACCEL_ABI_VERSION ||
+	if (dev->selected_abi < CPU_ACCEL_ABI_DOMAIN_VERSION ||
 	    READ_ONCE(dev->shared->state) != CPU_ACCEL_STATE_READY ||
 	    !cpu_accel_user_workload(dev->domain_config.workload) ||
 	    (dev->domain_config.workload ==
 	     CPU_ACCEL_WORKLOAD_USER_PIPELINE && !dev->queue_configured) ||
 	    current->mm == dev->companion_mm)
 		return -EOPNOTSUPP;
+	if (dev->device.attached)
+		return -EBUSY;
 	if (join->reserved)
 		return -EINVAL;
 	for (index = 0; index < dev->domain_config.cpu_count; index++) {
@@ -3989,7 +4442,7 @@ static long cpu_accel_ioctl(struct file *file, unsigned int command,
 			ret = -EFAULT;
 			break;
 		}
-		if (dev->selected_abi != CPU_ACCEL_ABI_VERSION) {
+		if (dev->selected_abi < CPU_ACCEL_ABI_DOMAIN_VERSION) {
 			ret = -EOPNOTSUPP;
 			break;
 		}
@@ -4053,6 +4506,150 @@ static long cpu_accel_ioctl(struct file *file, unsigned int command,
 			ret = -EFAULT;
 		break;
 
+	case CPU_ACCEL_IOC_DEVICE_GET_CAPABILITIES:
+	{
+		struct cpu_accel_device_capabilities device_capabilities;
+
+		if (copy_from_user(&device_capabilities,
+				   (void __user *)argument,
+				   sizeof(device_capabilities))) {
+			ret = -EFAULT;
+			break;
+		}
+		ret = cpu_accel_device_get_capabilities(dev,
+							&device_capabilities);
+		if (!ret &&
+		    copy_to_user((void __user *)argument, &device_capabilities,
+				 sizeof(device_capabilities)))
+			ret = -EFAULT;
+		break;
+	}
+
+	case CPU_ACCEL_IOC_DEVICE_ATTACH:
+	{
+		struct cpu_accel_device_attach device_attach;
+
+		if (copy_from_user(&device_attach, (void __user *)argument,
+				   sizeof(device_attach))) {
+			ret = -EFAULT;
+			break;
+		}
+		ret = cpu_accel_device_attach(dev, &device_attach);
+		if (!ret &&
+		    copy_to_user((void __user *)argument, &device_attach,
+				 sizeof(device_attach)))
+			ret = -EFAULT;
+		break;
+	}
+
+	case CPU_ACCEL_IOC_DEVICE_DETACH:
+	{
+		struct cpu_accel_device_ref device_ref;
+
+		if (copy_from_user(&device_ref, (void __user *)argument,
+				   sizeof(device_ref))) {
+			ret = -EFAULT;
+			break;
+		}
+		ret = cpu_accel_device_detach(dev, &device_ref);
+		break;
+	}
+
+	case CPU_ACCEL_IOC_DEVICE_DMA_MAP:
+	{
+		struct cpu_accel_device_dma_map device_dma_map;
+
+		if (copy_from_user(&device_dma_map,
+				   (void __user *)argument,
+				   sizeof(device_dma_map))) {
+			ret = -EFAULT;
+			break;
+		}
+		ret = cpu_accel_device_dma_map(dev, &device_dma_map);
+		if (!ret &&
+		    copy_to_user((void __user *)argument, &device_dma_map,
+				 sizeof(device_dma_map)))
+			ret = -EFAULT;
+		break;
+	}
+
+	case CPU_ACCEL_IOC_DEVICE_DMA_UNMAP:
+	case CPU_ACCEL_IOC_DEVICE_MMIO_UNMAP:
+	{
+		struct cpu_accel_device_mapping_ref device_mapping_ref;
+
+		if (copy_from_user(&device_mapping_ref,
+				   (void __user *)argument,
+				   sizeof(device_mapping_ref))) {
+			ret = -EFAULT;
+			break;
+		}
+		if (command == CPU_ACCEL_IOC_DEVICE_DMA_UNMAP)
+			ret = cpu_accel_device_mapping_unmap(
+				dev, &device_mapping_ref,
+				CPU_ACCEL_DEVICE_MAPPING_DMA);
+		else
+			ret = cpu_accel_device_mapping_unmap(
+				dev, &device_mapping_ref,
+				CPU_ACCEL_DEVICE_MAPPING_MMIO);
+		break;
+	}
+
+	case CPU_ACCEL_IOC_DEVICE_MMIO_MAP:
+	{
+		struct cpu_accel_device_mmio_map device_mmio_map;
+
+		if (copy_from_user(&device_mmio_map,
+				   (void __user *)argument,
+				   sizeof(device_mmio_map))) {
+			ret = -EFAULT;
+			break;
+		}
+		ret = cpu_accel_device_mmio_map(dev, &device_mmio_map);
+		if (!ret &&
+		    copy_to_user((void __user *)argument, &device_mmio_map,
+				 sizeof(device_mmio_map)))
+			ret = -EFAULT;
+		break;
+	}
+
+	case CPU_ACCEL_IOC_DEVICE_MAPPING_INFO:
+	{
+		struct cpu_accel_device_mapping_info device_mapping_info;
+
+		if (copy_from_user(&device_mapping_info,
+				   (void __user *)argument,
+				   sizeof(device_mapping_info))) {
+			ret = -EFAULT;
+			break;
+		}
+		ret = cpu_accel_device_mapping_info(dev,
+						    &device_mapping_info);
+		if (!ret &&
+		    copy_to_user((void __user *)argument,
+				 &device_mapping_info,
+				 sizeof(device_mapping_info)))
+			ret = -EFAULT;
+		break;
+	}
+
+	case CPU_ACCEL_IOC_DEVICE_STATUS:
+	{
+		struct cpu_accel_device_status device_status;
+
+		if (copy_from_user(&device_status, (void __user *)argument,
+				   sizeof(device_status))) {
+			ret = -EFAULT;
+			break;
+		}
+		ret = cpu_accel_device_status(dev, &device_status);
+		if (!ret &&
+		    copy_to_user((void __user *)argument, &device_status,
+				 sizeof(device_status)))
+			ret = -EFAULT;
+		break;
+	}
+
 	case CPU_ACCEL_IOC_CONFIG:
 	{
 		struct cpu_accel_worker *worker = dev->workers[0];
@@ -4062,7 +4659,7 @@ static long cpu_accel_ioctl(struct file *file, unsigned int command,
 			ret = -EFAULT;
 			break;
 		}
-		if (dev->selected_abi == CPU_ACCEL_ABI_VERSION) {
+		if (dev->selected_abi >= CPU_ACCEL_ABI_DOMAIN_VERSION) {
 			ret = -EOPNOTSUPP;
 			break;
 		}
@@ -4212,7 +4809,7 @@ config_fail:
 		break;
 
 	case CPU_ACCEL_IOC_START:
-		if (dev->selected_abi == CPU_ACCEL_ABI_VERSION) {
+		if (dev->selected_abi >= CPU_ACCEL_ABI_DOMAIN_VERSION) {
 			ret = -EOPNOTSUPP;
 			break;
 		}
@@ -4340,6 +4937,7 @@ config_fail:
 		}
 		if (ret)
 			break;
+		cpu_accel_device_clear(dev);
 		cpu_accel_domain_queue_clear(dev);
 		cpu_accel_region_detach_all(dev);
 		dev->configured = false;

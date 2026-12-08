@@ -5,10 +5,10 @@ CPU accelerator UAPI
 ========================
 
 This document is the normative contract for the CPU accelerator control UAPI.
-The current ABI is 25 and the minimum supported ABI is 23. ABI 23 and ABI 24
+The current ABI is 26 and the minimum supported ABI is 23. ABI 23 and ABI 24
 are frozen compatibility surfaces. The x86 ring-3 workload, image-admission,
-and ABI 25 static-domain extensions remain experimental and are not part of
-the frozen control-plane contract.
+ABI 25 static-domain, and ABI 26 device/static-DMA extensions remain
+experimental and are not part of the frozen control-plane contract.
 
 Object model
 ============
@@ -64,6 +64,21 @@ and bounded SPSC queue configuration. It also defines the per-worker telemetry
 mapping tokens returned by domain configuration. ABI 25 does not change
 ``struct cpu_accel_config``, ``struct cpu_accel_shared``, or any ABI 23/24
 command encoding.
+
+ABI 26 adds commands ``0x17`` through ``0x1f`` for device capabilities,
+attach and detach, fixed DMA map and unmap, fixed MMIO map and unmap, mapping
+information, and device status. The command objects and state values are
+defined by the Phase 11 contract. ABI 26 does not change any ABI 23, ABI 24,
+or ABI 25 object or command encoding.
+
+The first ABI 26 implementation is a test-only mock provider. It supports ABI
+gating, manager-only attach and detach, capabilities, status, complete-region
+DMA admission and overlap checks, mapping information, and DMA unmap
+bookkeeping. It does not program a real IOMMU, expose a BAR, or route device
+interrupts. MMIO mapping therefore returns ``EOPNOTSUPP``. A device cannot be
+attached while a worker joins or a domain starts; reset, detach, and manager
+release clear the mock attachment state. ABI 26 selection still supports the
+ABI 25 static-domain commands when no device is attached.
 
 An ABI 25 domain contains a fixed set of up to ``CPU_ACCEL_MAX_WORKERS``
 CPUs. Admission rejects repeated CPUs, CPU 0, an offline CPU, multiple NUMA
@@ -172,6 +187,11 @@ Compatibility matrix
      - Selects ABI 25, configures a multi-CPU static domain, and completes
        one independent user-oslat worker per selected CPU.
      - Phase 10 SMP gate
+   * - ABI 26 SDK on ABI 26 kernel
+     - Selects ABI 26, preserves ABI 25 static-domain behavior without a
+       device, and exercises the mock attach, capability, status, DMA, and
+       detach control plane.
+     - Expanded ABI contract test; runtime gate pending
 
 The direct ABI 23 client was runtime-tested against the ABI 24 kernel. The ABI
 24 SDK fallback path was validated with a test-only ``LD_PRELOAD`` ioctl shim

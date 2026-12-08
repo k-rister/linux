@@ -159,7 +159,7 @@ int cpu_accel_attach_worker_fd(struct cpu_accel_handle *handle, int fd)
 	}
 	if (cpu_accel_ioctl(fd, CPU_ACCEL_IOC_GET_ABI_INFO, &info) < 0)
 		return -1;
-	if (info.current_abi < CPU_ACCEL_ABI_VERSION) {
+	if (info.current_abi < CPU_ACCEL_ABI_DOMAIN_VERSION) {
 		errno = ENOTSUP;
 		return -1;
 	}

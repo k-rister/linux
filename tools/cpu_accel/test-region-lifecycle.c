@@ -222,7 +222,7 @@ static void test_destroy_while_configured(struct cpu_accel_handle *handle)
 		fail("configure destroy-test workload");
 	errno = 0;
 	expect_ioctl_failure("destroy configured region",
-			     cpu_accel_region_destroy(handle, &ref), EBUSY);
+			     cpu_accel_region_destroy(handle, &ref), EINVAL);
 	if (cpu_accel_reset(handle) < 0)
 		fail("reset destroy-test workload");
 	if (cpu_accel_region_destroy(handle, &ref) < 0)
@@ -236,23 +236,23 @@ static void test_abi_mismatch(void)
 	int fd;
 	void *mapping;
 
-	fd = memfd_create("cpu-accel-old-abi", 0);
+	fd = memfd_create("cpu-accel-unsupported-abi", 0);
 	if (fd < 0)
 		fail("create old-ABI test file");
 	if (ftruncate(fd, CPU_ACCEL_MAP_SIZE) < 0)
-		fail("size old-ABI test file");
+		fail("size unsupported-ABI test file");
 	mapping = mmap(NULL, CPU_ACCEL_MAP_SIZE, PROT_READ | PROT_WRITE,
 		       MAP_SHARED, fd, 0);
 	if (mapping == MAP_FAILED)
-		fail("map old-ABI test file");
+		fail("map unsupported-ABI test file");
 	shared = mapping;
-	shared->abi_version = CPU_ACCEL_ABI_VERSION - 1;
+	shared->abi_version = CPU_ACCEL_ABI_VERSION + 1;
 	shared->struct_size = sizeof(*shared);
 	shared->layout_fingerprint = CPU_ACCEL_LAYOUT_FINGERPRINT();
 	if (munmap(mapping, CPU_ACCEL_MAP_SIZE) < 0)
-		fail("unmap old-ABI test file");
+		fail("unmap unsupported-ABI test file");
 	errno = 0;
-	expect_ioctl_failure("attach old-ABI control mapping",
+	expect_ioctl_failure("attach unsupported-ABI control mapping",
 			     cpu_accel_attach_fd(&handle, fd), EPROTO);
 	close(fd);
 }
@@ -538,6 +538,9 @@ static void test_directional_region(struct cpu_accel_handle *handle,
 int main(void)
 {
 	struct cpu_accel_capabilities capabilities = {};
+	struct cpu_accel_abi_select select = {
+		.requested_abi = CPU_ACCEL_ABI_DOMAIN_VERSION - 1,
+	};
 	struct cpu_accel_handle handle;
 
 	page_size = sysconf(_SC_PAGESIZE);
@@ -545,6 +548,8 @@ int main(void)
 		fail("get page size");
 	if (cpu_accel_open(&handle) < 0)
 		fail("open cpu accelerator");
+	if (cpu_accel_set_abi_version(&handle, &select) < 0)
+		fail("select ABI 24 for region lifecycle");
 	if (cpu_accel_get_capabilities(&handle, &capabilities) < 0)
 		fail("get region capabilities");
 	if (!capabilities.max_region_count ||

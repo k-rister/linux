@@ -5,9 +5,10 @@
 #include <linux/ioctl.h>
 #include <linux/types.h>
 
-/* ABI 25 adds experimental static multi-worker domain commands. */
-#define CPU_ACCEL_ABI_VERSION		25
+/* ABI 26 adds experimental device and static-DMA commands. */
+#define CPU_ACCEL_ABI_VERSION		26
 #define CPU_ACCEL_ABI_MIN_VERSION	23
+#define CPU_ACCEL_ABI_DOMAIN_VERSION	25
 #define CPU_ACCEL_MAP_SIZE		(64U * 1024U)
 #define CPU_ACCEL_MAX_WORKERS		16U
 #define CPU_ACCEL_MAX_WORK_BYTES	(1ULL * 1024ULL * 1024ULL * 1024ULL)
@@ -402,6 +403,131 @@ struct cpu_accel_domain_queue_config {
 	__u32 capacities[CPU_ACCEL_MAX_SPSC_QUEUES];
 };
 
+#define CPU_ACCEL_MAX_DEVICE_DMA_MAPPINGS	16U
+#define CPU_ACCEL_MAX_DEVICE_MMIO_MAPPINGS	16U
+
+enum cpu_accel_device_provider {
+	CPU_ACCEL_DEVICE_PROVIDER_MOCK = 0,
+	CPU_ACCEL_DEVICE_PROVIDER_VFIO_IOMMUFD,
+};
+
+enum cpu_accel_device_state {
+	CPU_ACCEL_DEVICE_STATE_DETACHED = 0,
+	CPU_ACCEL_DEVICE_STATE_ATTACHED,
+	CPU_ACCEL_DEVICE_STATE_PREPARED,
+	CPU_ACCEL_DEVICE_STATE_ACTIVE,
+	CPU_ACCEL_DEVICE_STATE_QUIESCING,
+	CPU_ACCEL_DEVICE_STATE_FAILED,
+};
+
+enum cpu_accel_dma_direction {
+	CPU_ACCEL_DMA_DIRECTION_TO_DEVICE = 0,
+	CPU_ACCEL_DMA_DIRECTION_FROM_DEVICE,
+	CPU_ACCEL_DMA_DIRECTION_BIDIRECTIONAL,
+};
+
+enum cpu_accel_device_mapping_type {
+	CPU_ACCEL_DEVICE_MAPPING_DMA = 0,
+	CPU_ACCEL_DEVICE_MAPPING_MMIO,
+};
+
+enum cpu_accel_device_mapping_state {
+	CPU_ACCEL_DEVICE_MAPPING_CREATED = 0,
+	CPU_ACCEL_DEVICE_MAPPING_MAPPED,
+	CPU_ACCEL_DEVICE_MAPPING_ACTIVE,
+	CPU_ACCEL_DEVICE_MAPPING_REMOVED,
+	CPU_ACCEL_DEVICE_MAPPING_FAILED,
+};
+
+struct cpu_accel_device_capabilities {
+	__u64 device_epoch;
+	__u64 iova_start;
+	__u64 iova_end;
+	__u64 iova_alignment;
+	__u64 max_dma_mapping_bytes;
+	__u64 max_mmio_mapping_bytes;
+	__u32 provider;
+	__u32 flags;
+	__u32 max_dma_mappings;
+	__u32 max_mmio_mappings;
+	__u32 supported_dma_directions;
+	__u32 max_bar_index;
+	__u32 reserved;
+	__u32 reserved_words[4];
+};
+
+struct cpu_accel_device_attach {
+	__s32 iommufd;
+	__s32 device_fd;
+	__u32 provider;
+	__u32 flags;
+	__u64 device_epoch;
+	__u64 reserved_words[4];
+};
+
+struct cpu_accel_device_ref {
+	__u64 device_epoch;
+	__u32 flags;
+	__u32 reserved;
+};
+
+struct cpu_accel_device_dma_map {
+	__u64 device_epoch;
+	__u64 iova;
+	__u32 region_id;
+	__u32 direction;
+	__u32 mapping_id;
+	__u32 flags;
+	__u32 reserved_words[4];
+};
+
+struct cpu_accel_device_mapping_ref {
+	__u64 device_epoch;
+	__u32 mapping_id;
+	__u32 flags;
+};
+
+struct cpu_accel_device_mmio_map {
+	__u64 device_epoch;
+	__u64 size_bytes;
+	__u32 bar_index;
+	__u32 worker_index;
+	__u32 mapping_id;
+	__u32 flags;
+	__u64 mmap_token;
+	__u64 reserved_words[3];
+};
+
+struct cpu_accel_device_mapping_info {
+	__u64 device_epoch;
+	__u64 iova;
+	__u64 size_bytes;
+	__u64 mmap_token;
+	__u32 mapping_id;
+	__u32 mapping_type;
+	__u32 mapping_state;
+	__u32 direction;
+	__u32 region_id;
+	__u32 bar_index;
+	__u32 worker_index;
+	__u32 reserved_words[4];
+};
+
+struct cpu_accel_device_status {
+	__u64 device_epoch;
+	__u64 attach_ns;
+	__u64 prepare_ns;
+	__u64 active_ns;
+	__u64 terminal_ns;
+	__u32 provider;
+	__u32 state;
+	__u32 dma_mapping_count;
+	__u32 mmio_mapping_count;
+	__s32 result;
+	__u32 reserved;
+	__u32 reserved_words[4];
+};
+
 #define CPU_ACCEL_IOC_MAGIC	'C'
 #define CPU_ACCEL_IOC_CONFIG	_IOW(CPU_ACCEL_IOC_MAGIC, 0x00, \
 						struct cpu_accel_config)
@@ -444,5 +570,25 @@ struct cpu_accel_domain_queue_config {
 							struct cpu_accel_domain_worker_escape)
 #define CPU_ACCEL_IOC_DOMAIN_QUEUE_CONFIG	_IOWR(CPU_ACCEL_IOC_MAGIC, 0x16, \
 							struct cpu_accel_domain_queue_config)
+#define CPU_ACCEL_IOC_DEVICE_GET_CAPABILITIES \
+					_IOWR(CPU_ACCEL_IOC_MAGIC, 0x17, \
+					struct cpu_accel_device_capabilities)
+#define CPU_ACCEL_IOC_DEVICE_ATTACH	_IOWR(CPU_ACCEL_IOC_MAGIC, 0x18, \
+							struct cpu_accel_device_attach)
+#define CPU_ACCEL_IOC_DEVICE_DETACH	_IOW(CPU_ACCEL_IOC_MAGIC, 0x19, \
+							struct cpu_accel_device_ref)
+#define CPU_ACCEL_IOC_DEVICE_DMA_MAP	_IOWR(CPU_ACCEL_IOC_MAGIC, 0x1a, \
+							struct cpu_accel_device_dma_map)
+#define CPU_ACCEL_IOC_DEVICE_DMA_UNMAP	_IOW(CPU_ACCEL_IOC_MAGIC, 0x1b, \
+					struct cpu_accel_device_mapping_ref)
+#define CPU_ACCEL_IOC_DEVICE_MMIO_MAP	_IOWR(CPU_ACCEL_IOC_MAGIC, 0x1c, \
+							struct cpu_accel_device_mmio_map)
+#define CPU_ACCEL_IOC_DEVICE_MMIO_UNMAP	_IOW(CPU_ACCEL_IOC_MAGIC, 0x1d, \
+					struct cpu_accel_device_mapping_ref)
+#define CPU_ACCEL_IOC_DEVICE_MAPPING_INFO \
+					_IOWR(CPU_ACCEL_IOC_MAGIC, 0x1e, \
+					struct cpu_accel_device_mapping_info)
+#define CPU_ACCEL_IOC_DEVICE_STATUS	_IOWR(CPU_ACCEL_IOC_MAGIC, 0x1f, \
+							struct cpu_accel_device_status)
 
 #endif /* _UAPI_LINUX_CPU_ACCEL_H */

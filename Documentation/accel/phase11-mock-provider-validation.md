@@ -1,0 +1,86 @@
+# Phase 11 mock-provider control-plane validation
+
+## Scope
+
+This record documents the ABI 26 test-only mock-provider control-plane build
+and runtime validation on Simon. It covers attach and detach, capabilities,
+status, complete-region DMA admission and bookkeeping, mapping information,
+the 16-mapping limit, duplicate-region rejection, reset cleanup, manager-death
+release, and the focused compatibility regressions.
+
+This is not a claim that Phase 11 is complete. The full matrix in
+`phase11-device-dma-design.md` still requires physical VFIO/IOMMUFD
+integration, real IOMMU enforcement, MMIO, interrupts, provider faults,
+active-dataplane behavior, and performance gates.
+
+## Candidate
+
+- Branch: `codex/accelerator-v7.3-rebase`
+- Base commit: `be74dc26bfdc77eff1810ea957a2b6b145ea9144`
+- Worktree state: uncommitted Phase 11 implementation
+- Kernel release: `7.3.0-accel-tlbfix-00022-gbe74dc26bfdc-dirty`
+- Production-like configuration: `CONFIG_CPU_ACCEL=m`,
+  `CONFIG_CPU_ACCEL_CORE=y`, `CONFIG_FRAME_WARN=2048`, `CONFIG_KUNIT=y`
+
+| Artifact | SHA-256 |
+|---|---|
+| `bzImage` | `92f10e30d13e3d52acf8a5d893c53782732b58f420caf36e9a764814ca5f67ad` |
+| Initramfs | `a24a5420295c5dbbb4f3725db9ff123ebec1a6f197fb890678b49b17a171ab3b` |
+| Kernel config | `e69b65cf8f9f4abdfe72259f9299f95c5bba29816678fd79703bc6f28b18ccf3` |
+| `cpu_accel.ko` | `857207a70da48e31cb6ed721c1ed8e6af212febc94ba8182e604b502cab3f836` |
+| Runtime manifest | `047acb28dfa68db4339c7109c5bec25ae506a409e473c209626bb3ef30dc5024` |
+
+The tracked-diff SHA-256, excluding untracked Phase 11 documents, is
+`9b843f2e8e15f080f047adf26b168ad7001416fde2003aaf0ce8a0c070fe2634`.
+
+## Local validation
+
+| Gate | Result |
+|---|---|
+| `make drivers/cpu_accel/cpu_accel.o` | Pass |
+| `make -C tools/cpu_accel test-uapi-contract test-region-lifecycle test-uapi-lifecycle` | Pass |
+| `make -C tools/cpu_accel test-uapi-abi23-compat` | Pass |
+| `make SPHINXDIRS=accel htmldocs` | Pass |
+| `git diff --check` | Pass |
+| `git diff | ./scripts/checkpatch.pl --no-signoff -` | Pass, 0 errors and 0 warnings |
+
+The final production-like out-of-tree build completed successfully in
+`/tmp/build-simon-phase11-20261207b`. Modules were installed under
+`/tmp/simon-phase11-modules-20261207`.
+
+## Simon runtime
+
+- Host: `simon.lab.gtristers.consone.net` (`192.168.12.219`)
+- Target CPU: `5`
+- Boot mode: one-shot BLS entry `accel-phase11-1`
+- Persistent default: `accel-phase10-1`
+- Boot verification: `2026-12-08T00:12:46Z`
+- Evidence capture: `2026-12-08T00:32:55Z`
+
+| Gate | Tool SHA-256 | Result | UTC timestamp |
+|---|---|---|---|
+| ABI 26 contract and mock-provider matrix | `ae356fa5f15c35b0258420c48618b069cdbcdbd50b00bb5c294ccbfca58d57e8` | Pass | `2026-12-08T00:17:12Z` |
+| Lifecycle, reset, and manager death | `ca6dd0634c23d3ae3af5076438e1a54b005490496deb5296eb0831475b0dd387` | Pass | `2026-12-08T00:21:17Z` |
+| Region lifecycle regression | `afcc6620db2218c9f07aa9a314c01b24fadd8e69550c94fd55cd63acb18c8921` | Pass | `2026-12-08T00:26:21Z` |
+| ABI 23 compatibility | `7c1fb90a0dcded02778068fa1a4f87882cef70194791a9b357a34471ef1043dd` | Pass | `2026-12-08T00:27:32Z` |
+
+After all gates, `/proc/modules` reported `cpu_accel ... 0`, confirming that
+the module refcount returned to zero. `/dev/cpu_accel` remained present, no
+`cpu_accel` message appeared in the captured kernel log, and no BUG, warning,
+or call trace was attributable to the accelerator. The captured log contains
+only the host's boot-time speculative-return-stack-overflow mitigation notice.
+
+## Evidence
+
+Canonical remote evidence is retained under `/root/accel-phase11`:
+
+- `/root/accel-phase11/logs/boot-verify.log`
+- `/root/accel-phase11/logs/results.log`
+- `/root/accel-phase11/logs/final-evidence.log`
+- `/root/accel-phase11/logs/dmesg.log`
+- `/root/accel-phase11/logs/kernel-journal.log`
+- `/root/accel-phase11/SHA256SUMS`
+
+The persistent Phase 10 default remains selected after the one-shot boot.
+`/boot` retains 29 MiB free after the additive Phase 11 kernel and initramfs;
+no old boot artifacts were removed.

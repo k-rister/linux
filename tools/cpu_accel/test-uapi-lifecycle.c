@@ -12,6 +12,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -28,6 +30,20 @@ static bool terminal_state(uint32_t state)
 		state == CPU_ACCEL_STATE_ERROR ||
 		state == CPU_ACCEL_STATE_WATCHDOG ||
 		state == CPU_ACCEL_STATE_ESCAPED;
+}
+
+static void expect_ioctl_failure(const char *message, int result,
+				 int expected)
+{
+	if (!result) {
+		fprintf(stderr, "%s unexpectedly succeeded\n", message);
+		exit(1);
+	}
+	if (errno != expected) {
+		fprintf(stderr, "%s returned errno %d, expected %d\n",
+			message, errno, expected);
+		exit(1);
+	}
 }
 
 static void set_activation_fail_worker(uint32_t worker_index)
@@ -180,6 +196,9 @@ static void test_manager_crash(unsigned int cpu)
 	pid_t child;
 	char marker;
 	struct cpu_accel_handle handle;
+	struct cpu_accel_abi_select select = {
+		.requested_abi = CPU_ACCEL_ABI_DOMAIN_VERSION - 1,
+	};
 	uint32_t state;
 	uint32_t mode;
 
@@ -201,6 +220,8 @@ static void test_manager_crash(unsigned int cpu)
 			fail("pin manager crash child");
 		if (cpu_accel_open(&handle) < 0)
 			fail("open manager crash device");
+		if (cpu_accel_set_abi_version(&handle, &select) < 0)
+			fail("select ABI 24 for manager crash");
 		if (cpu_accel_configure(&handle, &config) < 0)
 			fail("configure manager crash workload");
 		if (cpu_accel_start(&handle) < 0)
@@ -232,6 +253,132 @@ static void test_manager_crash(unsigned int cpu)
 	}
 	if (cpu_accel_reset(&handle) < 0)
 		fail("reset after manager crash");
+	cpu_accel_close(&handle);
+}
+
+static void test_device_reset(void)
+{
+	struct cpu_accel_region_create region_create = {
+		.size_bytes = 4096,
+		.permissions = CPU_ACCEL_REGION_PERM_BIDIRECTIONAL,
+		.numa_node = -1,
+	};
+	struct cpu_accel_region_ref region_ref = {};
+	struct cpu_accel_device_attach attach = {
+		.iommufd = -1,
+		.device_fd = -1,
+		.provider = CPU_ACCEL_DEVICE_PROVIDER_MOCK,
+	};
+	struct cpu_accel_device_dma_map dma_map = {};
+	struct cpu_accel_device_capabilities capabilities = {};
+	struct cpu_accel_handle handle;
+	void *region_mapping;
+
+	if (cpu_accel_open(&handle) < 0)
+		fail("open device reset test");
+	if (cpu_accel_region_create(&handle, &region_create) < 0)
+		fail("create device reset test region");
+	region_mapping = cpu_accel_region_mmap(&handle, &region_create, true);
+	if (region_mapping == MAP_FAILED)
+		fail("map device reset test region");
+	region_ref.region_id = region_create.region_id;
+	region_ref.epoch = region_create.epoch;
+	if (cpu_accel_region_attach(&handle, &region_ref) < 0)
+		fail("attach device reset test region");
+	if (ioctl(handle.fd, CPU_ACCEL_IOC_DEVICE_ATTACH, &attach) < 0)
+		fail("attach device reset test device");
+	dma_map.device_epoch = attach.device_epoch;
+	dma_map.region_id = region_create.region_id;
+	dma_map.direction = CPU_ACCEL_DMA_DIRECTION_BIDIRECTIONAL;
+	dma_map.iova = 1ULL << 30;
+	if (ioctl(handle.fd, CPU_ACCEL_IOC_DEVICE_DMA_MAP, &dma_map) < 0)
+		fail("map device reset test DMA region");
+	if (cpu_accel_reset(&handle) < 0)
+		fail("reset device state");
+	capabilities.device_epoch = attach.device_epoch;
+	errno = 0;
+	expect_ioctl_failure("get capabilities after device reset",
+			     ioctl(handle.fd,
+				   CPU_ACCEL_IOC_DEVICE_GET_CAPABILITIES,
+				   &capabilities), ENOENT);
+	if (munmap(region_mapping, region_create.size_bytes) < 0)
+		fail("unmap device reset test region");
+	cpu_accel_close(&handle);
+}
+
+static void test_device_manager_death(void)
+{
+	struct cpu_accel_region_create region_create = {
+		.size_bytes = 4096,
+		.permissions = CPU_ACCEL_REGION_PERM_BIDIRECTIONAL,
+		.numa_node = -1,
+	};
+	struct cpu_accel_region_ref region_ref = {};
+	struct cpu_accel_device_attach attach = {
+		.iommufd = -1,
+		.device_fd = -1,
+		.provider = CPU_ACCEL_DEVICE_PROVIDER_MOCK,
+	};
+	struct cpu_accel_device_dma_map dma_map = {};
+	struct cpu_accel_device_capabilities capabilities = {};
+	struct cpu_accel_handle handle;
+	uint64_t device_epoch;
+	int pipes[2];
+	pid_t child;
+
+	if (pipe(pipes) < 0)
+		fail("create device manager-death pipe");
+	child = fork();
+	if (child < 0)
+		fail("fork device manager-death child");
+	if (!child) {
+		void *region_mapping;
+
+		close(pipes[0]);
+		if (cpu_accel_open(&handle) < 0)
+			fail("open device manager-death device");
+		if (cpu_accel_region_create(&handle, &region_create) < 0)
+			fail("create device manager-death region");
+		region_mapping =
+			cpu_accel_region_mmap(&handle, &region_create, true);
+		if (region_mapping == MAP_FAILED)
+			fail("map device manager-death region");
+		region_ref.region_id = region_create.region_id;
+		region_ref.epoch = region_create.epoch;
+		if (cpu_accel_region_attach(&handle, &region_ref) < 0)
+			fail("attach device manager-death region");
+		if (ioctl(handle.fd, CPU_ACCEL_IOC_DEVICE_ATTACH, &attach) < 0)
+			fail("attach device manager-death device");
+		dma_map.device_epoch = attach.device_epoch;
+		dma_map.region_id = region_create.region_id;
+		dma_map.direction = CPU_ACCEL_DMA_DIRECTION_BIDIRECTIONAL;
+		dma_map.iova = 1ULL << 30;
+		if (ioctl(handle.fd, CPU_ACCEL_IOC_DEVICE_DMA_MAP, &dma_map) < 0)
+			fail("map device manager-death DMA region");
+		if (write(pipes[1], &attach.device_epoch,
+			  sizeof(attach.device_epoch)) !=
+		    sizeof(attach.device_epoch))
+			fail("signal device manager-death mapping");
+		pause();
+		_exit(0);
+	}
+	close(pipes[1]);
+	if (read(pipes[0], &device_epoch, sizeof(device_epoch)) !=
+	    sizeof(device_epoch))
+		fail("wait for device manager-death mapping");
+	close(pipes[0]);
+	if (kill(child, SIGKILL) < 0)
+		fail("kill device manager-death child");
+	if (waitpid(child, NULL, 0) < 0)
+		fail("reap device manager-death child");
+	if (cpu_accel_open(&handle) < 0)
+		fail("reopen after device manager death");
+	capabilities.device_epoch = device_epoch;
+	errno = 0;
+	expect_ioctl_failure("get capabilities after manager death",
+			     ioctl(handle.fd,
+				   CPU_ACCEL_IOC_DEVICE_GET_CAPABILITIES,
+				   &capabilities), ENOENT);
 	cpu_accel_close(&handle);
 }
 
@@ -521,6 +668,8 @@ int main(int argc, char **argv)
 		fprintf(stderr, "unexpected arguments\n");
 		return 1;
 	}
+	test_device_reset();
+	test_device_manager_death();
 	smp_cpu_count = parse_smp_cpus(smp_cpus);
 	if (smp_cpu_count) {
 		test_smp_activation_rollback(smp_cpus, smp_cpu_count);

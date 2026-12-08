@@ -104,6 +104,9 @@ maintainers before the first non-test provider is considered production
 candidate. That review is not a prerequisite for beginning the ABI design and
 mock-provider validation.
 
+The draft boundary and open review questions for that provider are recorded in
+`phase11-vfio-iommufd-adapter-design.md`.
+
 ## Static DMA model
 
 DMA memory comes from existing pinned CPU-accel workload regions. Before a
@@ -321,7 +324,8 @@ described as Phase 11 completion.
 4. Implement transactional attach, activation, stop, detach, and manager-death
    release.
 5. Add provider fault injection and the full mock-provider matrix.
-6. Design and review the VFIO/IOMMUFD adapter with the relevant maintainers.
+6. Design and review the VFIO/IOMMUFD adapter with the relevant maintainers
+   using `phase11-vfio-iommufd-adapter-design.md`.
 7. Implement the adapter and repeat the matrix on a dedicated test device.
 8. Run the physical-device smoke, environment-gated soak, and all regression
    gates.

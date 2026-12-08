@@ -1,0 +1,194 @@
+# CPU accelerator Phase 11 VFIO/IOMMUFD adapter design
+
+Date: 2026-12-08
+Branch: `codex/accelerator-v7.3-rebase`
+Status: draft for subsystem review; no adapter implementation exists
+
+## Objective
+
+Define the boundary between the ABI 26 cpu-accel device model and the first
+physical provider: a VFIO device cdev bound to an IOMMUFD context. The adapter
+must preserve Linux ownership of the PCI/IOMMU subsystem, expose only fixed
+poll-only DMA and MMIO access to a sealed accelerator domain, and fail
+deterministically when descriptor identity, IOMMU isolation, interrupt policy,
+quiesce, reset, or mapping validation cannot be guaranteed.
+
+This document is an implementation prerequisite, not a claim that VFIO,
+IOMMUFD, physical-device, or active-dataplane support is complete.
+
+## Non-goals
+
+The first adapter does not:
+
+* turn every VFIO device into a cpu-accel provider;
+* bypass VFIO, IOMMUFD, PCI, IRQ, or architecture-maintainer ownership;
+* support dynamic mappings, interrupts on owned CPUs, migration, or SR-IOV;
+* accept userspace pointers, physical addresses, or unvalidated BAR addresses;
+* use a boot-critical, storage, management, or production-network device;
+* expose MMIO before the sealed-page-table backend can install an uncached,
+  non-executable, access-checked mapping.
+
+## Descriptor and ownership model
+
+The companion opens a VFIO device cdev, creates or selects an IOMMUFD context,
+and passes both descriptors to `CPU_ACCEL_IOC_DEVICE_ATTACH`. The adapter
+takes file references with `fget()` and retains them until provider release.
+The descriptors may be closed by the companion after attach; the kernel
+references keep the VFIO cdev and IOMMUFD context alive.
+
+Attach must:
+
+1. require a VFIO device cdev, not a group or container file;
+2. reject the no-IOMMU and unsafe-emulation profiles;
+3. acquire a `struct vfio_device` through a VFIO-core helper;
+4. acquire the IOMMUFD context with `iommufd_ctx_from_fd()`;
+5. verify that the device is already bound to that same context using the
+   existing VFIO/IOMMUFD identity helpers;
+6. verify the device can be represented by the selected cpu-accel profile;
+7. record the device identity, NUMA topology, IOMMU group, and descriptor
+   lifecycle for diagnostics without exposing raw physical addresses.
+
+VFIO currently keeps `vfio_device_from_file()` and `vfio_device_fops` private.
+A new exported VFIO helper is therefore required. It must validate the file
+operation, acquire the device registration under the VFIO locking rules, and
+provide a symmetric put operation. This helper needs review by the VFIO
+maintainers before implementation.
+
+## Fixed DMA model
+
+The ABI 26 `DEVICE_DMA_MAP` operation must remain a kernel-authorized
+transition from a cpu-accel workload region to one fixed IOVA extent. The
+adapter must not trust a userspace-created mapping merely because the manager
+supplied an IOVA.
+
+The preferred design is a new IOMMUFD kernel API that installs a mapping from
+the pages already owned and pinned by cpu-accel into the IOAS used by the
+selected VFIO device. It must:
+
+* consume cpu-accel's `struct page *` array, not userspace addresses;
+* enforce page alignment, length, direction, and IOVA constraints;
+* reserve the complete extent without merging into an unrelated mapping;
+* make the mapping immutable while the cpu-accel domain is active;
+* return a mapping identity that can be removed exactly once;
+* fail without partial state when the IOMMU cannot represent the request.
+
+An alternative is to require the companion to create the IOAS mapping through
+the IOMMUFD UAPI before calling cpu-accel. That design would need an ABI
+semantic change because `DEVICE_DMA_MAP` would validate an existing mapping
+rather than create one. It would also need a stronger kernel check that the
+mapping resolves to exactly the selected cpu-accel region pages. This
+alternative is not preferred because it widens the manager's authority over
+the device address space.
+
+The IOMMUFD maintainers must decide whether the preferred kernel API is
+acceptable or whether the validation-only model is required. Either decision
+must be reflected in the ABI documentation before implementation.
+
+## Device control profile
+
+Generic VFIO device operations do not define cpu-accel's semantic contract for
+masking every dataplane interrupt, reaching a bounded quiet point, or resetting
+the function. Calling VFIO UAPI ioctls from inside the kernel is not an
+acceptable adapter design.
+
+The first physical provider must therefore select an explicit device profile.
+A profile is allowed only when:
+
+* its device-specific control path can mask all dataplane interrupts;
+* its poll-only mailbox or scratchpad has a documented quiet condition;
+* its reset path can be issued from the Linux control CPU with bounded
+  completion or a bounded failure result;
+* its BAR extents, cache modes, and access sizes are known;
+* its DMA direction and IOMMU requirements are compatible with the fixed map;
+* it is a dedicated test function and is excluded from boot and production
+  service.
+
+The initial candidate should be a dedicated PCI test function with a
+documented DMA scratchpad and poll-only mailbox. A production NIC must not be
+used for the first adapter even if its VFIO driver can be opened.
+
+The profile can be implemented either as a cpu-accel-side device-specific
+backend or as a reviewed VFIO device-operation extension. The choice is an
+open review question; silently treating `vfio_pci` reset or IRQ ioctls as a
+generic cpu-accel lifecycle is not acceptable.
+
+## MMIO exposure
+
+MMIO admission remains blocked until the provider can return safe,
+page-aligned physical extents and the x86 backend can install them in the
+sealed worker page tables. The mapping must be:
+
+* non-executable;
+* uncached or otherwise architecture-correct for the advertised access type;
+* bounded exactly to the provider-validated extent;
+* absent from the manager's active address space;
+* immutable while the domain is active;
+* removable only after all workers are terminal and device quiesce or reset
+  has completed.
+
+The adapter must not use a VFIO userspace VMA as an implicit authority. The
+provider and architecture backend need an explicit PFN-or-physical-range
+contract that preserves VFIO ownership and avoids mapping an arbitrary
+userspace-supplied address.
+
+## Lifecycle
+
+The adapter follows the already implemented provider ordering:
+
+1. validate descriptors, device profile, NUMA topology, and IOMMU context;
+2. create fixed DMA mappings and admit MMIO only after the backend contract
+   is implemented;
+3. install worker-visible mappings before worker join;
+4. mask interrupts before CPU activation;
+5. on normal completion, begin quiesce, mask interrupts, end quiesce, unmap
+   all live mappings, and return an unmapped device to `ATTACHED`;
+6. on failure, mask interrupts, begin fail-stop quiesce, reset, then attempt
+   unmap while preserving `FAILED` state and the first provider error;
+7. release VFIO and IOMMUFD file references only after the cpu-accel
+   attachment is terminal and no worker remains active.
+
+Descriptor release must be idempotent under manager death, worker failure,
+provider failure, and module teardown. The existing cpu-accel file-release
+fail-stop path is the owner of last resort.
+
+## Validation matrix
+
+| ID | Class | Scenario | Required result |
+|---|---|---|---|
+| P11-VFIO-01 | Descriptor identity | Group/container file, wrong cdev, stale fd, closed fd, or non-VFIO fd | Attach fails without state changes or leaked references. |
+| P11-VFIO-02 | Context identity | Device cdev bound to a different IOMMUFD context | Attach fails; no IOAS or profile state is installed. |
+| P11-VFIO-03 | Exclusive ownership | Reopen or attach the same cdev to a second domain | Second attach fails; first attachment remains valid. |
+| P11-VFIO-04 | DMA admission | Map each supported direction and maximum tested extent | Exact IOVA, length, direction, and region identity are recorded. |
+| P11-VFIO-05 | DMA isolation | Device access to unmapped IOVA or beyond a mapped extent | IOMMU blocks the access; domain fails stop-safe; no unrelated memory is modified. |
+| P11-VFIO-06 | Mapping immutability | Map, unmap, or replace while the domain is active | Rejected before any provider or IOMMU state change. |
+| P11-VFIO-07 | Interrupt policy | Any dataplane vector targeted at an owned CPU or not maskable | Admission or activation fails before worker entry. |
+| P11-VFIO-08 | Quiesce/reset | Normal stop, worker fault, timeout, reset failure, and manager death | Existing cpu-accel terminal ordering is preserved; no CPU or descriptor leak. |
+| P11-VFIO-09 | MMIO exposure | Fixed-width accesses inside and just outside each BAR extent | Correct access succeeds; outside access is contained and terminal. |
+| P11-VFIO-10 | Active dataplane | Poll-only DMA/MMIO scratch workload | No ioctl, IRQ, dynamic map, migration, or context switch on the active path. |
+| P11-VFIO-11 | Regression | ABI 23, ABI 24, ABI 25, mock provider, and SMP gates | All prior gates pass without a physical device attached. |
+
+The physical rows must identify the exact device, firmware, BIOS/IOMMU mode,
+kernel, CPU set, artifact hashes, and remote evidence path. A single smoke run
+does not satisfy Phase 11.
+
+## Review questions
+
+This design requires explicit maintainer review before code:
+
+1. What VFIO-core helper should export cdev-file to `struct vfio_device`
+   acquisition and release?
+2. Should IOMMUFD expose a kernel API that installs a fixed mapping from
+   kernel-pinned cpu-accel pages, or must cpu-accel validate a
+   companion-created UAPI mapping?
+3. Should the first device profile live in cpu-accel, in a VFIO device
+   driver, or behind a new reviewed VFIO operation set?
+4. What is the acceptable bounded timeout and ownership rule for physical
+   reset and quiesce callbacks?
+5. What explicit contract should carry provider MMIO extents into the x86
+   sealed-page-table backend?
+6. Which dedicated test device should be used for the first environment-gated
+   matrix?
+
+No adapter code should be merged until these questions have maintainer
+answers and the ABI documentation agrees with the chosen mapping-creation
+model.

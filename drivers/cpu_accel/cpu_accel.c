@@ -376,6 +376,33 @@ struct cpu_accel_device_mapping {
 	bool live;
 };
 
+struct cpu_accel_device;
+
+struct cpu_accel_provider_ops {
+	int (*validate_attach)(struct cpu_accel_device *dev,
+			       const struct cpu_accel_device_attach *attach);
+	int (*fill_capabilities)(struct cpu_accel_device *dev,
+				 struct cpu_accel_device_capabilities *capabilities);
+	u32 (*dma_supported_directions)(struct cpu_accel_device *dev);
+	int (*map_dma)(struct cpu_accel_device *dev,
+		       const struct cpu_accel_region *region,
+		       const struct cpu_accel_device_dma_map *map,
+		       struct cpu_accel_device_mapping *mapping);
+	int (*unmap_dma)(struct cpu_accel_device *dev,
+			 const struct cpu_accel_device_mapping *mapping);
+	int (*map_mmio)(struct cpu_accel_device *dev,
+			const struct cpu_accel_device_mmio_map *map,
+			struct cpu_accel_device_mapping *mapping);
+	int (*unmap_mmio)(struct cpu_accel_device *dev,
+			  const struct cpu_accel_device_mapping *mapping);
+	int (*mask_interrupts)(struct cpu_accel_device *dev);
+	int (*unmask_interrupts)(struct cpu_accel_device *dev);
+	int (*begin_quiesce)(struct cpu_accel_device *dev);
+	int (*end_quiesce)(struct cpu_accel_device *dev);
+	int (*reset)(struct cpu_accel_device *dev);
+	int (*release)(struct cpu_accel_device *dev);
+};
+
 struct cpu_accel_device_attachment {
 	struct cpu_accel_device_mapping mappings[
 		CPU_ACCEL_MAX_DEVICE_DMA_MAPPINGS +
@@ -388,6 +415,7 @@ struct cpu_accel_device_attachment {
 	u32 provider;
 	u32 state;
 	int result;
+	const struct cpu_accel_provider_ops *ops;
 	bool attached;
 };
 
@@ -498,6 +526,7 @@ static u64 cpu_accel_max_region_bytes = 1ULL << 30;
 static u64 cpu_accel_max_total_region_bytes = 1ULL << 32;
 static unsigned int cpu_accel_max_region_count = CPU_ACCEL_MAX_REGIONS;
 static unsigned int cpu_accel_domain_activation_fail_worker = UINT_MAX;
+static char *cpu_accel_mock_provider_fail_op;
 
 module_param_named(max_region_bytes, cpu_accel_max_region_bytes, ullong, 0644);
 MODULE_PARM_DESC(max_region_bytes, "Maximum bytes per cpu-accel region");
@@ -511,6 +540,10 @@ module_param_named(domain_activation_fail_worker,
 		   cpu_accel_domain_activation_fail_worker, uint, 0644);
 MODULE_PARM_DESC(domain_activation_fail_worker,
 		 "fail activation of this worker index for rollback testing");
+module_param_named(mock_provider_fail_op, cpu_accel_mock_provider_fail_op,
+		   charp, 0644);
+MODULE_PARM_DESC(mock_provider_fail_op,
+		 "mock provider operation to fail for fault-injection testing");
 
 static void cpu_accel_worker_state_write(struct cpu_accel_worker *worker,
 					 u32 state);
@@ -1393,11 +1426,22 @@ static bool cpu_accel_device_region_mapped(struct cpu_accel_device *dev,
 	return false;
 }
 
-static void cpu_accel_device_clear(struct cpu_accel_device *dev)
+static int cpu_accel_device_clear(struct cpu_accel_device *dev)
 {
+	const struct cpu_accel_provider_ops *ops = dev->device.ops;
+	int ret = 0;
+
 	if (!dev->device.attached)
-		return;
+		return 0;
+	if (ops && ops->release)
+		ret = ops->release(dev);
+	if (ret) {
+		dev->device.state = CPU_ACCEL_DEVICE_STATE_FAILED;
+		dev->device.result = ret;
+		return ret;
+	}
 	memset(&dev->device, 0, sizeof(dev->device));
+	return 0;
 }
 
 static int cpu_accel_device_check(struct cpu_accel_device *dev, u64 epoch)
@@ -1421,11 +1465,205 @@ static bool cpu_accel_device_domain_idle(struct cpu_accel_device *dev)
 		!atomic_read(&dev->domain_active);
 }
 
+static int cpu_accel_mock_fault(const char *operation)
+{
+	if (cpu_accel_mock_provider_fail_op &&
+	    cpu_accel_mock_provider_fail_op[0] &&
+	    sysfs_streq(cpu_accel_mock_provider_fail_op, operation))
+		return -EIO;
+	return 0;
+}
+
+static int cpu_accel_mock_validate_attach(struct cpu_accel_device *dev,
+					  const struct cpu_accel_device_attach *attach)
+{
+	int ret = cpu_accel_mock_fault("validate_attach");
+
+	(void)dev;
+	if (ret)
+		return ret;
+	if (attach->iommufd != -1 || attach->device_fd != -1)
+		return -EINVAL;
+	return 0;
+}
+
+static int cpu_accel_mock_fill_capabilities(struct cpu_accel_device *dev,
+					    struct cpu_accel_device_capabilities *capabilities)
+{
+	int ret = cpu_accel_mock_fault("fill_capabilities");
+
+	if (ret)
+		return ret;
+	*capabilities = (struct cpu_accel_device_capabilities){
+		.device_epoch = dev->device.epoch,
+		.iova_start = CPU_ACCEL_DEVICE_MOCK_IOVA_START,
+		.iova_end = CPU_ACCEL_DEVICE_MOCK_IOVA_END,
+		.iova_alignment = PAGE_SIZE,
+		.max_dma_mapping_bytes = 1ULL << 30,
+		.max_mmio_mapping_bytes = 0,
+		.provider = CPU_ACCEL_DEVICE_PROVIDER_MOCK,
+		.max_dma_mappings = CPU_ACCEL_MAX_DEVICE_DMA_MAPPINGS,
+		.max_mmio_mappings = 0,
+		.supported_dma_directions =
+			(1U << CPU_ACCEL_DMA_DIRECTION_TO_DEVICE) |
+			(1U << CPU_ACCEL_DMA_DIRECTION_FROM_DEVICE) |
+			(1U << CPU_ACCEL_DMA_DIRECTION_BIDIRECTIONAL),
+		.max_bar_index = 0,
+	};
+	return 0;
+}
+
+static u32 cpu_accel_mock_dma_supported_directions(struct cpu_accel_device *dev)
+{
+	(void)dev;
+	return (1U << CPU_ACCEL_DMA_DIRECTION_TO_DEVICE) |
+		(1U << CPU_ACCEL_DMA_DIRECTION_FROM_DEVICE) |
+		(1U << CPU_ACCEL_DMA_DIRECTION_BIDIRECTIONAL);
+}
+
+static int cpu_accel_mock_map_dma(struct cpu_accel_device *dev,
+				  const struct cpu_accel_region *region,
+				  const struct cpu_accel_device_dma_map *map,
+				  struct cpu_accel_device_mapping *mapping)
+{
+	u32 supported_directions = (1U << CPU_ACCEL_DMA_DIRECTION_TO_DEVICE) |
+		(1U << CPU_ACCEL_DMA_DIRECTION_FROM_DEVICE) |
+		(1U << CPU_ACCEL_DMA_DIRECTION_BIDIRECTIONAL);
+	int ret = cpu_accel_mock_fault("map_dma");
+
+	(void)dev;
+	(void)mapping;
+	if (ret)
+		return ret;
+	if (map->direction > CPU_ACCEL_DMA_DIRECTION_BIDIRECTIONAL ||
+	    !(supported_directions & (1U << map->direction)))
+		return -EINVAL;
+	if (region->bytes > 1ULL << 30)
+		return -EINVAL;
+	if (map->iova & (PAGE_SIZE - 1))
+		return -EINVAL;
+	if (map->iova < CPU_ACCEL_DEVICE_MOCK_IOVA_START ||
+	    map->iova > CPU_ACCEL_DEVICE_MOCK_IOVA_END ||
+	    region->bytes >
+	    CPU_ACCEL_DEVICE_MOCK_IOVA_END - map->iova + 1)
+		return -EINVAL;
+	return 0;
+}
+
+static int cpu_accel_mock_unmap_dma(struct cpu_accel_device *dev,
+				    const struct cpu_accel_device_mapping *mapping)
+{
+	int ret = cpu_accel_mock_fault("unmap_dma");
+
+	(void)dev;
+	(void)mapping;
+	if (ret)
+		return ret;
+	return 0;
+}
+
+static int cpu_accel_mock_map_mmio(struct cpu_accel_device *dev,
+				   const struct cpu_accel_device_mmio_map *map,
+				   struct cpu_accel_device_mapping *mapping)
+{
+	int ret = cpu_accel_mock_fault("map_mmio");
+
+	(void)dev;
+	(void)map;
+	(void)mapping;
+	if (ret)
+		return ret;
+	return -EOPNOTSUPP;
+}
+
+static int cpu_accel_mock_unmap_mmio(struct cpu_accel_device *dev,
+				     const struct cpu_accel_device_mapping *mapping)
+{
+	int ret = cpu_accel_mock_fault("unmap_mmio");
+
+	(void)dev;
+	(void)mapping;
+	if (ret)
+		return ret;
+	return -EOPNOTSUPP;
+}
+
+static int cpu_accel_mock_mask_interrupts(struct cpu_accel_device *dev)
+{
+	(void)dev;
+	return cpu_accel_mock_fault("mask_interrupts");
+}
+
+static int cpu_accel_mock_unmask_interrupts(struct cpu_accel_device *dev)
+{
+	(void)dev;
+	return cpu_accel_mock_fault("unmask_interrupts");
+}
+
+static int cpu_accel_mock_begin_quiesce(struct cpu_accel_device *dev)
+{
+	(void)dev;
+	return cpu_accel_mock_fault("begin_quiesce");
+}
+
+static int cpu_accel_mock_end_quiesce(struct cpu_accel_device *dev)
+{
+	(void)dev;
+	return cpu_accel_mock_fault("end_quiesce");
+}
+
+static int cpu_accel_mock_reset(struct cpu_accel_device *dev)
+{
+	(void)dev;
+	return cpu_accel_mock_fault("reset");
+}
+
+static int cpu_accel_mock_release(struct cpu_accel_device *dev)
+{
+	(void)dev;
+	return cpu_accel_mock_fault("release");
+}
+
+static const struct cpu_accel_provider_ops cpu_accel_mock_provider_ops = {
+	.validate_attach = cpu_accel_mock_validate_attach,
+	.fill_capabilities = cpu_accel_mock_fill_capabilities,
+	.dma_supported_directions = cpu_accel_mock_dma_supported_directions,
+	.map_dma = cpu_accel_mock_map_dma,
+	.unmap_dma = cpu_accel_mock_unmap_dma,
+	.map_mmio = cpu_accel_mock_map_mmio,
+	.unmap_mmio = cpu_accel_mock_unmap_mmio,
+	.mask_interrupts = cpu_accel_mock_mask_interrupts,
+	.unmask_interrupts = cpu_accel_mock_unmask_interrupts,
+	.begin_quiesce = cpu_accel_mock_begin_quiesce,
+	.end_quiesce = cpu_accel_mock_end_quiesce,
+	.reset = cpu_accel_mock_reset,
+	.release = cpu_accel_mock_release,
+};
+
+static const struct cpu_accel_provider_ops * const
+cpu_accel_provider_ops_table[] = {
+	[CPU_ACCEL_DEVICE_PROVIDER_MOCK] = &cpu_accel_mock_provider_ops,
+	[CPU_ACCEL_DEVICE_PROVIDER_VFIO_IOMMUFD] = NULL,
+};
+
+static int cpu_accel_provider_ops_for(u32 provider,
+				      const struct cpu_accel_provider_ops **ops)
+{
+	if (provider >= ARRAY_SIZE(cpu_accel_provider_ops_table))
+		return -EINVAL;
+	if (!cpu_accel_provider_ops_table[provider])
+		return -EOPNOTSUPP;
+	*ops = cpu_accel_provider_ops_table[provider];
+	return 0;
+}
+
 static int cpu_accel_device_attach(struct cpu_accel_device *dev,
 				   struct cpu_accel_device_attach *attach)
 {
+	const struct cpu_accel_provider_ops *ops;
 	u64 epoch;
 	unsigned int index;
+	int ret;
 
 	if (dev->selected_abi != CPU_ACCEL_ABI_VERSION)
 		return -EOPNOTSUPP;
@@ -1437,12 +1675,12 @@ static int cpu_accel_device_attach(struct cpu_accel_device *dev,
 		if (attach->reserved_words[index])
 			return -EINVAL;
 	}
-	if (attach->provider > CPU_ACCEL_DEVICE_PROVIDER_VFIO_IOMMUFD)
-		return -EINVAL;
-	if (attach->provider != CPU_ACCEL_DEVICE_PROVIDER_MOCK)
-		return -EOPNOTSUPP;
-	if (attach->iommufd != -1 || attach->device_fd != -1)
-		return -EINVAL;
+	ret = cpu_accel_provider_ops_for(attach->provider, &ops);
+	if (ret)
+		return ret;
+	ret = ops->validate_attach(dev, attach);
+	if (ret)
+		return ret;
 	if (dev->device.attached)
 		return -EBUSY;
 	if (!cpu_accel_device_domain_idle(dev))
@@ -1453,6 +1691,7 @@ static int cpu_accel_device_attach(struct cpu_accel_device *dev,
 		epoch = atomic64_inc_return(&cpu_accel_device_epoch_sequence);
 	dev->device.attached = true;
 	dev->device.provider = attach->provider;
+	dev->device.ops = ops;
 	dev->device.state = CPU_ACCEL_DEVICE_STATE_ATTACHED;
 	dev->device.result = 0;
 	dev->device.epoch = epoch;
@@ -1476,45 +1715,7 @@ static int cpu_accel_device_detach(struct cpu_accel_device *dev,
 		return -EBUSY;
 	if (!cpu_accel_device_domain_idle(dev))
 		return -EBUSY;
-	cpu_accel_device_clear(dev);
-	return 0;
-}
-
-static void cpu_accel_device_fill_capabilities(
-		struct cpu_accel_device *dev,
-		struct cpu_accel_device_capabilities *capabilities)
-{
-	*capabilities = (struct cpu_accel_device_capabilities){
-		.device_epoch = dev->device.epoch,
-		.iova_start = CPU_ACCEL_DEVICE_MOCK_IOVA_START,
-		.iova_end = CPU_ACCEL_DEVICE_MOCK_IOVA_END,
-		.iova_alignment = PAGE_SIZE,
-		.max_dma_mapping_bytes = 1ULL << 30,
-		.max_mmio_mapping_bytes = 0,
-		.provider = CPU_ACCEL_DEVICE_PROVIDER_MOCK,
-		.max_dma_mappings = CPU_ACCEL_MAX_DEVICE_DMA_MAPPINGS,
-		.max_mmio_mappings = 0,
-		.supported_dma_directions =
-			(1U << CPU_ACCEL_DMA_DIRECTION_TO_DEVICE) |
-			(1U << CPU_ACCEL_DMA_DIRECTION_FROM_DEVICE) |
-			(1U << CPU_ACCEL_DMA_DIRECTION_BIDIRECTIONAL),
-		.max_bar_index = 0,
-	};
-}
-
-static u32 cpu_accel_device_supported_directions(
-		struct cpu_accel_device *dev)
-{
-	(void)dev;
-	return (1U << CPU_ACCEL_DMA_DIRECTION_TO_DEVICE) |
-		(1U << CPU_ACCEL_DMA_DIRECTION_FROM_DEVICE) |
-		(1U << CPU_ACCEL_DMA_DIRECTION_BIDIRECTIONAL);
-}
-
-static u64 cpu_accel_device_max_dma_bytes(struct cpu_accel_device *dev)
-{
-	(void)dev;
-	return 1ULL << 30;
+	return cpu_accel_device_clear(dev);
 }
 
 static int cpu_accel_device_get_capabilities(
@@ -1534,7 +1735,9 @@ static int cpu_accel_device_get_capabilities(
 		if (capabilities->reserved_words[index])
 			return -EINVAL;
 	}
-	cpu_accel_device_fill_capabilities(dev, capabilities);
+	ret = dev->device.ops->fill_capabilities(dev, capabilities);
+	if (ret)
+		return ret;
 	return 0;
 }
 
@@ -1575,7 +1778,7 @@ static int cpu_accel_device_dma_map(struct cpu_accel_device *dev,
 	if (!cpu_accel_device_domain_idle(dev))
 		return -EBUSY;
 	if (map->direction > CPU_ACCEL_DMA_DIRECTION_BIDIRECTIONAL ||
-	    !(cpu_accel_device_supported_directions(dev) &
+	    !(dev->device.ops->dma_supported_directions(dev) &
 	      (1U << map->direction)))
 		return -EINVAL;
 	if (!map->region_id || map->region_id > CPU_ACCEL_MAX_REGIONS)
@@ -1594,19 +1797,7 @@ static int cpu_accel_device_dma_map(struct cpu_accel_device *dev,
 		mutex_unlock(&dev->region_lock);
 		return -EINVAL;
 	}
-	if (region->bytes > cpu_accel_device_max_dma_bytes(dev)) {
-		mutex_unlock(&dev->region_lock);
-		return -EINVAL;
-	}
 	mutex_unlock(&dev->region_lock);
-
-	if (map->iova & (PAGE_SIZE - 1))
-		return -EINVAL;
-	if (map->iova < CPU_ACCEL_DEVICE_MOCK_IOVA_START ||
-	    map->iova > CPU_ACCEL_DEVICE_MOCK_IOVA_END ||
-	    region->bytes >
-	    CPU_ACCEL_DEVICE_MOCK_IOVA_END - map->iova + 1)
-		return -EINVAL;
 
 	for (index = 0; index < ARRAY_SIZE(dev->device.mappings); index++) {
 		struct cpu_accel_device_mapping *candidate =
@@ -1630,14 +1821,20 @@ static int cpu_accel_device_dma_map(struct cpu_accel_device *dev,
 	if (!mapping)
 		return -EBUSY;
 
-	mapping->iova = map->iova;
-	mapping->size_bytes = region->bytes;
 	mapping->mapping_id = mapping - dev->device.mappings + 1;
 	mapping->mapping_type = CPU_ACCEL_DEVICE_MAPPING_DMA;
+	mapping->present = true;
+	ret = dev->device.ops->map_dma(dev, region, map, mapping);
+	if (ret) {
+		memset(mapping, 0, sizeof(*mapping));
+		return ret;
+	}
+
+	mapping->iova = map->iova;
+	mapping->size_bytes = region->bytes;
 	mapping->mapping_state = CPU_ACCEL_DEVICE_MAPPING_MAPPED;
 	mapping->direction = map->direction;
 	mapping->region_id = map->region_id;
-	mapping->present = true;
 	mapping->live = true;
 	map->mapping_id = mapping->mapping_id;
 
@@ -1675,6 +1872,13 @@ static int cpu_accel_device_mapping_unmap(
 	if (!cpu_accel_device_domain_idle(dev))
 		return -EBUSY;
 
+	if (mapping_type == CPU_ACCEL_DEVICE_MAPPING_DMA)
+		ret = dev->device.ops->unmap_dma(dev, mapping);
+	else
+		ret = dev->device.ops->unmap_mmio(dev, mapping);
+	if (ret)
+		return ret;
+
 	mapping->mapping_state = CPU_ACCEL_DEVICE_MAPPING_REMOVED;
 	mapping->live = false;
 	return 0;
@@ -1683,6 +1887,8 @@ static int cpu_accel_device_mapping_unmap(
 static int cpu_accel_device_mmio_map(struct cpu_accel_device *dev,
 				     struct cpu_accel_device_mmio_map *map)
 {
+	struct cpu_accel_device_mapping *mapping = NULL;
+	unsigned int mmio_mapping_count = 0;
 	unsigned int index;
 	int ret;
 
@@ -1695,7 +1901,46 @@ static int cpu_accel_device_mmio_map(struct cpu_accel_device *dev,
 		if (map->reserved_words[index])
 			return -EINVAL;
 	}
-	return -EOPNOTSUPP;
+	if (!cpu_accel_device_domain_idle(dev))
+		return -EBUSY;
+
+	for (index = 0; index < ARRAY_SIZE(dev->device.mappings); index++) {
+		struct cpu_accel_device_mapping *candidate =
+			&dev->device.mappings[index];
+
+		if (candidate->live &&
+		    candidate->mapping_type == CPU_ACCEL_DEVICE_MAPPING_MMIO)
+			mmio_mapping_count++;
+		if (!mapping && !candidate->live)
+			mapping = candidate;
+	}
+	if (mmio_mapping_count >= CPU_ACCEL_MAX_DEVICE_MMIO_MAPPINGS)
+		return -EBUSY;
+	if (!mapping)
+		return -EBUSY;
+
+	mapping->mapping_id = mapping - dev->device.mappings + 1;
+	mapping->mapping_type = CPU_ACCEL_DEVICE_MAPPING_MMIO;
+	mapping->present = true;
+	ret = dev->device.ops->map_mmio(dev, map, mapping);
+	if (ret) {
+		memset(mapping, 0, sizeof(*mapping));
+		return ret;
+	}
+
+	mapping->size_bytes = map->size_bytes;
+	mapping->bar_index = map->bar_index;
+	mapping->worker_index = map->worker_index;
+	mapping->mapping_state = CPU_ACCEL_DEVICE_MAPPING_MAPPED;
+	mapping->live = true;
+	map->mapping_id = mapping->mapping_id;
+	map->mmap_token = mapping->mmap_token;
+
+	if (dev->device.state == CPU_ACCEL_DEVICE_STATE_ATTACHED) {
+		dev->device.state = CPU_ACCEL_DEVICE_STATE_PREPARED;
+		dev->device.prepare_ns = ktime_get_ns();
+	}
+	return 0;
 }
 
 static int cpu_accel_device_mapping_info(

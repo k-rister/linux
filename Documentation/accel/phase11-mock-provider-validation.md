@@ -6,12 +6,13 @@ This record documents the ABI 26 test-only mock-provider control-plane build
 and runtime validation on Simon. It covers attach and detach, capabilities,
 status, complete-region DMA admission and bookkeeping, mapping information,
 the 16-mapping limit, duplicate-region rejection, reset cleanup, manager-death
-release, and the focused compatibility regressions.
+release, the internal provider-ops boundary, control-plane provider fault
+injection, and the focused compatibility regressions.
 
 This is not a claim that Phase 11 is complete. The full matrix in
 `phase11-device-dma-design.md` still requires physical VFIO/IOMMUFD
-integration, real IOMMU enforcement, MMIO, interrupts, provider faults,
-active-dataplane behavior, and performance gates.
+integration, real IOMMU enforcement, MMIO exposure, interrupt/quiesce/reset
+lifecycle faults, active-dataplane behavior, and performance gates.
 
 ## Candidate
 
@@ -69,6 +70,37 @@ the module refcount returned to zero. `/dev/cpu_accel` remained present, no
 `cpu_accel` message appeared in the captured kernel log, and no BUG, warning,
 or call trace was attributable to the accelerator. The captured log contains
 only the host's boot-time speculative-return-stack-overflow mitigation notice.
+
+## Provider-ops and fault-injection follow-up
+
+The initial Phase 11 implementation was committed as
+`2984e241d2a38b47a84108653ce0c5dcd3d8f9de`. The follow-up provider-ops and
+fault-injection work is uncommitted on top of that commit. Simon remained on
+the already-running `7.3.0-accel-tlbfix-00022-gbe74dc26bfdc-dirty` candidate;
+only `cpu_accel.ko` was replaced while its refcount was zero.
+
+| Follow-up artifact | SHA-256 |
+|---|---|
+| `cpu_accel.ko` | `2253abb25793d0adc6510fec0001b892dd0470c30c060f27d4f6e553bc369170` |
+| `test-uapi-contract` | `6ce012b5c1548bc1daa3f7027205ab40ceeec2817fcc237a5ce5c3d838543ad9` |
+
+| Follow-up gate | Result |
+|---|---|
+| Production-like `cpu_accel.o` and `cpu_accel.ko` build | Pass |
+| Focused userspace tool builds | Pass |
+| Accelerator Sphinx docs | Pass |
+| `git diff --check` and strict checkpatch | Pass |
+| ABI 26 contract with provider fault injection on Simon | Pass at `2026-12-08T01:55:35Z` |
+| Region lifecycle, lifecycle/reset/manager-death, and ABI 23 regressions on Simon | Pass |
+| Simon `cpu_accel` dmesg check | Pass at `2026-12-08T01:55:54Z` |
+
+The contract test injects failures into mock-provider attach validation,
+capability reporting, DMA map, DMA unmap, MMIO map, and ownership release. The
+fault parameter is cleared after each case. After the follow-up gates, the
+module refcount was zero, `mock_provider_fail_op` was empty, and no
+`cpu_accel` message appeared in the kernel log. An unrelated boot-time SRSO
+mitigation warning remains present. The interrupt, quiesce, and reset provider
+hooks are not yet exercised by lifecycle integration.
 
 ## Evidence
 

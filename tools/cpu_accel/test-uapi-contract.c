@@ -44,6 +44,24 @@ static void expect_ioctl_failure(const char *message, int result, int expected)
 	}
 }
 
+static void set_mock_provider_fail_op(const char *operation)
+{
+	const char *path =
+		"/sys/module/cpu_accel/parameters/mock_provider_fail_op";
+	FILE *parameter = fopen(path, "w");
+	int write_result;
+	int close_result;
+
+	if (!parameter)
+		fail("set mock provider failure operation");
+	write_result = fprintf(parameter, "%s\n", operation ? operation : "");
+	close_result = fclose(parameter);
+	if (write_result < 0 || close_result) {
+		errno = errno ? errno : EIO;
+		fail("set mock provider failure operation");
+	}
+}
+
 static unsigned int test_target_cpu(void)
 {
 	cpu_set_t allowed;
@@ -240,6 +258,13 @@ static void test_device_contract(struct cpu_accel_handle *handle)
 				   &attach), EINVAL);
 	attach.iommufd = -1;
 
+	set_mock_provider_fail_op("validate_attach");
+	errno = 0;
+	expect_ioctl_failure("attach mock device with provider failure",
+			     ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_ATTACH,
+				   &attach), EIO);
+	set_mock_provider_fail_op(NULL);
+
 	if (ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_ATTACH, &attach) < 0)
 		fail("attach mock device");
 	if (!attach.device_epoch) {
@@ -276,6 +301,13 @@ static void test_device_contract(struct cpu_accel_handle *handle)
 				   CPU_ACCEL_IOC_DEVICE_GET_CAPABILITIES,
 				   &capabilities), EINVAL);
 	capabilities.flags = 0;
+	set_mock_provider_fail_op("fill_capabilities");
+	errno = 0;
+	expect_ioctl_failure("get device capabilities with provider failure",
+			     ioctl(handle->fd,
+				   CPU_ACCEL_IOC_DEVICE_GET_CAPABILITIES,
+				   &capabilities), EIO);
+	set_mock_provider_fail_op(NULL);
 	if (ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_GET_CAPABILITIES,
 		  &capabilities) < 0)
 		fail("get mock device capabilities");
@@ -346,6 +378,12 @@ static void test_device_contract(struct cpu_accel_handle *handle)
 
 	dma_map.region_id = region_create.region_id;
 	dma_map.iova = capabilities.iova_start;
+	set_mock_provider_fail_op("map_dma");
+	errno = 0;
+	expect_ioctl_failure("map DMA with provider failure",
+			     ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_DMA_MAP,
+				   &dma_map), EIO);
+	set_mock_provider_fail_op(NULL);
 	if (ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_DMA_MAP, &dma_map) < 0)
 		fail("map DMA-test region");
 	if (!dma_map.mapping_id) {
@@ -374,6 +412,15 @@ static void test_device_contract(struct cpu_accel_handle *handle)
 		fprintf(stderr, "invalid prepared device status\n");
 		exit(1);
 	}
+
+	mapping_ref.device_epoch = attach.device_epoch;
+	mapping_ref.mapping_id = dma_map.mapping_id;
+	set_mock_provider_fail_op("unmap_dma");
+	errno = 0;
+	expect_ioctl_failure("unmap DMA with provider failure",
+			     ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_DMA_UNMAP,
+				   &mapping_ref), EIO);
+	set_mock_provider_fail_op(NULL);
 
 	dma_map.mapping_id = 0;
 	dma_map.iova += capabilities.iova_alignment;
@@ -423,6 +470,12 @@ static void test_device_contract(struct cpu_accel_handle *handle)
 				   &mapping_ref), EALREADY);
 
 	mmio_map.device_epoch = attach.device_epoch;
+	set_mock_provider_fail_op("map_mmio");
+	errno = 0;
+	expect_ioctl_failure("map mock MMIO with provider failure",
+			     ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_MMIO_MAP,
+				   &mmio_map), EIO);
+	set_mock_provider_fail_op(NULL);
 	errno = 0;
 	expect_ioctl_failure("map unsupported mock MMIO",
 			     ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_MMIO_MAP,
@@ -463,6 +516,19 @@ static void test_device_contract(struct cpu_accel_handle *handle)
 			     ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_DETACH,
 				   &detach), EINVAL);
 	detach.device_epoch = attach.device_epoch;
+	set_mock_provider_fail_op("release");
+	errno = 0;
+	expect_ioctl_failure("detach device with provider release failure",
+			     ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_DETACH,
+				   &detach), EIO);
+	set_mock_provider_fail_op(NULL);
+	if (ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_STATUS, &status) < 0)
+		fail("get failed-release device status");
+	if (status.state != CPU_ACCEL_DEVICE_STATE_FAILED ||
+	    status.result != -EIO) {
+		fprintf(stderr, "invalid provider-release failure status\n");
+		exit(1);
+	}
 	if (ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_DETACH, &detach) < 0)
 		fail("detach mock device");
 	if (cpu_accel_region_detach(handle, &region_ref) < 0)

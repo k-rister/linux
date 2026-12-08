@@ -2,9 +2,10 @@
 
 Date: 2026-12-08
 Branch: `codex/accelerator-v7.3-rebase`
-Status: research prototype; core validation-only adapter implemented; software
-	gates pass; device profile and physical matrix remain pending; upstream
-	review is intentionally bypassed
+Status: research prototype; core validation-only adapter and admission-only
+	dummy-function profile implemented; software gates pass; full device
+	profile and physical matrix remain pending; upstream review is
+	intentionally bypassed
 
 ## Objective
 
@@ -146,6 +147,20 @@ The initial candidate should be a dedicated PCI test function with a
 documented DMA scratchpad and poll-only mailbox. A production NIC must not be
 used for the first adapter even if its VFIO driver can be opened.
 
+### Admission-only AMD dummy-function profile
+
+The first executable profile is intentionally narrower than the target
+device profile. It accepts only the AMD Starship/Matisse PCIe dummy function
+(`1022:148a`), verifies that it is a PCI device with no standard or ROM BAR
+and no MSI or MSI-X capability, and advertises no DMA mappings, MMIO mappings,
+or control-plane operations. Simon's `2e:00.0` instance is isolated in IOMMU
+group 30 and is suitable only for descriptor, context, and exclusive-ownership
+validation.
+
+This profile is not a substitute for the required DMA scratchpad and poll-only
+mailbox. Active-domain admission remains unsupported until a device with those
+properties is selected and implemented.
+
 The profile can be implemented either as a cpu-accel-side device-specific
 backend or as a reviewed VFIO device-operation extension. The choice is an
 open review question; silently treating `vfio_pci` reset or IRQ ioctls as a
@@ -202,6 +217,8 @@ The core adapter is implemented and covered by software gates:
 * VFIO device-cdev acquisition and registration release;
 * IOMMUFD context acquisition and same-context validation;
 * one-attachment-per-VFIO-device enforcement;
+* an admission-only exact-device profile for the AMD `1022:148a` dummy
+  function;
 * validation-only fixed-DMA admission with page-for-page region comparison;
 * generic mapping immutability while the domain is not idle;
 * strict checkpatch, focused userspace tool builds, `W=1` object builds, and a
@@ -209,7 +226,8 @@ The core adapter is implemented and covered by software gates:
 
 The remaining gaps are deliberate:
 
-* no device-specific admission profile has been selected or validated;
+* no full device profile with DMA, MMIO, and control operations has been
+  selected or validated;
 * interrupt, quiesce, reset, MMIO, and active-dataplane operations remain
   unsupported;
 * the physical-device validation matrix has not been run;
@@ -220,6 +238,7 @@ The remaining gaps are deliberate:
 
 | ID | Class | Scenario | Required result |
 |---|---|---|---|
+| P11-VFIO-00 | Admission profile | AMD `1022:148a` dummy function and any other VFIO device | Exact dummy function attaches; unsupported devices fail without state changes; no DMA, MMIO, or control capability is advertised. |
 | P11-VFIO-01 | Descriptor identity | Group/container file, wrong cdev, stale fd, closed fd, or non-VFIO fd | Attach fails without state changes or leaked references. |
 | P11-VFIO-02 | Context identity | Device cdev bound to a different IOMMUFD context | Attach fails; no IOAS or profile state is installed. |
 | P11-VFIO-03 | Exclusive ownership | Reopen or attach the same cdev to a second domain | Second attach fails; first attachment remains valid. |

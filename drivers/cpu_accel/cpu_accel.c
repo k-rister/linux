@@ -19,6 +19,7 @@
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/pci.h>
 #include <linux/preempt.h>
 #include <linux/processor.h>
 #include <linux/ptrace.h>
@@ -429,10 +430,13 @@ struct cpu_accel_vfio_iommufd_state {
 	struct file *device_file;
 	struct vfio_device *vdev;
 	struct iommufd_ctx *ictx;
+	bool admission_only;
 };
 
 static DEFINE_XARRAY(cpu_accel_vfio_iommufd_devices);
 static DEFINE_MUTEX(cpu_accel_vfio_iommufd_lock);
+
+#define CPU_ACCEL_VFIO_ADMISSION_ONLY_AMD_DEVICE	0x148a
 
 struct cpu_accel_user_image {
 	struct task_struct *task;
@@ -1813,6 +1817,29 @@ static void cpu_accel_vfio_iommufd_state_free(struct cpu_accel_device *dev)
 	mutex_unlock(&cpu_accel_vfio_iommufd_lock);
 }
 
+static bool cpu_accel_vfio_admission_only_profile(struct vfio_device *vdev)
+{
+	struct pci_dev *pdev;
+	unsigned int bar;
+
+	if (!vdev->dev || !dev_is_pci(vdev->dev))
+		return false;
+
+	pdev = to_pci_dev(vdev->dev);
+	if (pdev->vendor != PCI_VENDOR_ID_AMD ||
+	    pdev->device != CPU_ACCEL_VFIO_ADMISSION_ONLY_AMD_DEVICE)
+		return false;
+	if (pdev->msi_cap || pdev->msix_cap)
+		return false;
+
+	for (bar = 0; bar < PCI_STD_NUM_BARS; bar++) {
+		if (pci_resource_len(pdev, bar))
+			return false;
+	}
+
+	return !pci_resource_len(pdev, PCI_ROM_RESOURCE);
+}
+
 static int cpu_accel_vfio_validate_attach(struct cpu_accel_device *dev,
 					  const struct cpu_accel_device_attach *attach)
 {
@@ -1840,6 +1867,10 @@ static int cpu_accel_vfio_validate_attach(struct cpu_accel_device *dev,
 		ret = PTR_ERR(vdev);
 		goto fail_file;
 	}
+	if (!cpu_accel_vfio_admission_only_profile(vdev)) {
+		ret = -EOPNOTSUPP;
+		goto fail_vdev;
+	}
 
 	ictx = iommufd_ctx_from_fd(attach->iommufd);
 	if (IS_ERR(ictx)) {
@@ -1855,6 +1886,7 @@ static int cpu_accel_vfio_validate_attach(struct cpu_accel_device *dev,
 	state->device_file = device_file;
 	state->vdev = vdev;
 	state->ictx = ictx;
+	state->admission_only = true;
 
 	mutex_lock(&cpu_accel_vfio_iommufd_lock);
 	ret = xa_insert(&cpu_accel_vfio_iommufd_devices,
@@ -1889,17 +1921,14 @@ static int cpu_accel_vfio_fill_capabilities(struct cpu_accel_device *dev,
 	*capabilities = (struct cpu_accel_device_capabilities){
 		.device_epoch = dev->device.epoch,
 		.iova_start = 0,
-		.iova_end = U64_MAX,
+		.iova_end = 0,
 		.iova_alignment = PAGE_SIZE,
-		.max_dma_mapping_bytes = 1ULL << 30,
+		.max_dma_mapping_bytes = 0,
 		.max_mmio_mapping_bytes = 0,
 		.provider = CPU_ACCEL_DEVICE_PROVIDER_VFIO_IOMMUFD,
-		.max_dma_mappings = CPU_ACCEL_MAX_DEVICE_DMA_MAPPINGS,
+		.max_dma_mappings = 0,
 		.max_mmio_mappings = 0,
-		.supported_dma_directions =
-			(1U << CPU_ACCEL_DMA_DIRECTION_TO_DEVICE) |
-			(1U << CPU_ACCEL_DMA_DIRECTION_FROM_DEVICE) |
-			(1U << CPU_ACCEL_DMA_DIRECTION_BIDIRECTIONAL),
+		.supported_dma_directions = 0,
 		.max_bar_index = 0,
 	};
 	return 0;
@@ -1908,9 +1937,7 @@ static int cpu_accel_vfio_fill_capabilities(struct cpu_accel_device *dev,
 static u32 cpu_accel_vfio_supported_directions(struct cpu_accel_device *dev)
 {
 	(void)dev;
-	return (1U << CPU_ACCEL_DMA_DIRECTION_TO_DEVICE) |
-		(1U << CPU_ACCEL_DMA_DIRECTION_FROM_DEVICE) |
-		(1U << CPU_ACCEL_DMA_DIRECTION_BIDIRECTIONAL);
+	return 0;
 }
 
 static int cpu_accel_vfio_map_dma(struct cpu_accel_device *dev,
@@ -1931,6 +1958,8 @@ static int cpu_accel_vfio_map_dma(struct cpu_accel_device *dev,
 	(void)mapping;
 	if (!state)
 		return -ENOENT;
+	if (state->admission_only)
+		return -EOPNOTSUPP;
 	if (!PAGE_ALIGNED(map->iova) || !PAGE_ALIGNED(region->bytes) ||
 	    !region->bytes || region->bytes > 1ULL << 30)
 		return -EINVAL;

@@ -17,6 +17,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -1443,6 +1444,8 @@ static void usage(FILE *stream, const char *program)
 		"Usage:\n"
 		"  %s run [--cpu N] [--duration-ms N] [--period-us N]\n"
 		"      [--cpus CPU[,CPU...]] (multi-CPU user-oslat)\n"
+		"      [--mock-device] (attach mock device to SMP domain)\n"
+		"      [--mock-device-fail-unmap] (inject DMA unmap failure)\n"
 		"      [--queue-capacity N] (power-of-two SPSC slots)\n"
 		"      [--smp-fail-worker N] (expect one worker to fail)\n"
 		"      [--smp-join-delay-ms N] (test final-worker startup delay)\n"
@@ -1458,6 +1461,24 @@ static void usage(FILE *stream, const char *program)
 		"  %s status\n"
 		"  %s reset\n",
 		program, program, program, program, program);
+}
+
+static int set_mock_provider_fail_op(const char *operation)
+{
+	const char *path =
+		"/sys/module/cpu_accel/parameters/mock_provider_fail_op";
+	FILE *parameter = fopen(path, "w");
+	int write_result;
+
+	if (!parameter)
+		return -1;
+	write_result = fprintf(parameter, "%s\n", operation ? operation : "");
+	if (write_result < 0 || fclose(parameter)) {
+		if (!errno)
+			errno = EIO;
+		return -1;
+	}
+	return 0;
 }
 
 static int pin_control_cpu(void)
@@ -2825,7 +2846,9 @@ static int run_smp_user_workload(const struct cpu_accel_config *requested,
 				 unsigned int cpu_count,
 				 unsigned int fail_worker,
 				 uint64_t queue_capacity,
-				 uint64_t join_delay_ms)
+				 uint64_t join_delay_ms,
+				 bool mock_device,
+				 bool mock_device_fail_unmap)
 {
 	struct cpu_accel_handle handle;
 	struct cpu_accel_capabilities capabilities = {};
@@ -2833,6 +2856,13 @@ static int run_smp_user_workload(const struct cpu_accel_config *requested,
 	struct cpu_accel_domain_queue_config queue_config = {};
 	struct cpu_accel_domain_status domain_status = {};
 	struct cpu_accel_domain_worker_escape worker_escape = {};
+	struct cpu_accel_device_attach device_attach = {
+		.iommufd = -1,
+		.device_fd = -1,
+		.provider = CPU_ACCEL_DEVICE_PROVIDER_MOCK,
+	};
+	struct cpu_accel_device_dma_map dma_map = {};
+	struct cpu_accel_device_status device_status = {};
 	struct cpu_accel_region_create region_create = {};
 	struct cpu_accel_region_ref region_ref = {};
 	struct {
@@ -2961,6 +2991,30 @@ static int run_smp_user_workload(const struct cpu_accel_config *requested,
 		}
 		queues[index].ref = region_ref;
 		queues[index].mapping->epoch = region_ref.epoch;
+	}
+
+	if (mock_device) {
+		if (ioctl(handle.fd, CPU_ACCEL_IOC_DEVICE_ATTACH,
+			  &device_attach) < 0) {
+			perror("attach SMP mock device");
+			goto out_regions;
+		}
+		dma_map = (struct cpu_accel_device_dma_map){
+			.device_epoch = device_attach.device_epoch,
+			.region_id = regions[0].create.region_id,
+			.direction = CPU_ACCEL_DMA_DIRECTION_BIDIRECTIONAL,
+			.iova = 1ULL << 30,
+		};
+		if (ioctl(handle.fd, CPU_ACCEL_IOC_DEVICE_DMA_MAP,
+			  &dma_map) < 0) {
+			perror("map SMP mock DMA region");
+			goto out_regions;
+		}
+		if (mock_device_fail_unmap &&
+		    set_mock_provider_fail_op("unmap_dma")) {
+			perror("set SMP mock DMA unmap failure");
+			goto out_regions;
+		}
 	}
 
 	domain_config = (struct cpu_accel_domain_config){
@@ -3194,6 +3248,27 @@ static int run_smp_user_workload(const struct cpu_accel_config *requested,
 		perror("get final SMP accelerator status");
 		ret = 1;
 	}
+	if (mock_device) {
+		device_status.device_epoch = device_attach.device_epoch;
+		if (ioctl(handle.fd, CPU_ACCEL_IOC_DEVICE_STATUS,
+			  &device_status) < 0) {
+			perror("get final SMP mock device status");
+			ret = 1;
+		} else if (mock_device_fail_unmap) {
+			if (device_status.state !=
+			    CPU_ACCEL_DEVICE_STATE_FAILED ||
+			    device_status.result != -EIO ||
+			    device_status.dma_mapping_count != 1)
+				ret = 1;
+		} else if (device_status.state !=
+			   CPU_ACCEL_DEVICE_STATE_ATTACHED ||
+			   device_status.dma_mapping_count ||
+			   device_status.mmio_mapping_count ||
+			   device_status.result) {
+			fprintf(stderr, "SMP mock device did not clean up\n");
+			ret = 1;
+		}
+	}
 	if (expected_failure) {
 		if (domain_status.state != CPU_ACCEL_STATE_ESCAPED ||
 		    domain_status.terminal_workers != cpu_count ||
@@ -3223,6 +3298,11 @@ out_stop:
 			ret = 1;
 	}
 out_domain:
+	if (mock_device_fail_unmap &&
+	    set_mock_provider_fail_op(NULL)) {
+		perror("clear SMP mock DMA unmap failure");
+		ret = 1;
+	}
 	if (domain_configured && cpu_accel_exit(&handle) < 0) {
 		perror("exit SMP accelerator domain");
 		ret = 1;
@@ -3314,6 +3394,7 @@ out_domain:
 		}
 	}
 	if ((!expected_failure &&
+	     !mock_device_fail_unmap &&
 	     domain_status.state != CPU_ACCEL_STATE_COMPLETE) ||
 	    handle.shared->mode != CPU_ACCEL_MODE_LINUX)
 		ret = 1;
@@ -3414,6 +3495,8 @@ static int run_workload(const char *program, int argc, char **argv)
 	uint64_t smp_join_delay_ms = 0;
 	unsigned int timeout_ms;
 	bool cpu_selected = false;
+	bool mock_device = false;
+	bool mock_device_fail_unmap = false;
 	int persistent = 0;
 	int require_quiescent = 0;
 	int quarantine_irqs = 0;
@@ -3468,6 +3551,11 @@ static int run_workload(const char *program, int argc, char **argv)
 				return 2;
 			}
 			queue_capacity = value;
+		} else if (!strcmp(argv[index], "--mock-device")) {
+			mock_device = true;
+		} else if (!strcmp(argv[index], "--mock-device-fail-unmap")) {
+			mock_device = true;
+			mock_device_fail_unmap = true;
 		} else if (!strcmp(argv[index], "--duration-ms") &&
 			   index + 1 < argc) {
 			if (parse_u64(argv[++index], &value) ||
@@ -3584,7 +3672,15 @@ static int run_workload(const char *program, int argc, char **argv)
 					     smp_cpu_count,
 					     smp_fail_worker,
 					     queue_capacity,
-					     smp_join_delay_ms);
+					     smp_join_delay_ms,
+					     mock_device,
+					     mock_device_fail_unmap);
+	}
+	if (mock_device) {
+		fprintf(stderr,
+			"%s: --mock-device requires --cpus with a user workload\n",
+			program);
+		return 2;
 	}
 	if (config.workload == CPU_ACCEL_WORKLOAD_USER_PIPELINE) {
 		fprintf(stderr,

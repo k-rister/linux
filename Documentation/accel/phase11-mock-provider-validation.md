@@ -7,8 +7,8 @@ and runtime validation on Simon. It covers attach and detach, capabilities,
 status, complete-region DMA admission and bookkeeping, mapping information,
 the 16-mapping limit, duplicate-region rejection, reset cleanup, manager-death
 release, the internal provider-ops boundary, control-plane provider fault
-injection, provider lifecycle integration, and the focused compatibility
-regressions.
+injection, provider lifecycle integration, mapping lifecycle integration, and
+the focused compatibility regressions.
 
 This is not a claim that Phase 11 is complete. The full matrix in
 `phase11-device-dma-design.md` still requires physical VFIO/IOMMUFD
@@ -137,6 +137,47 @@ and an empty `mock_provider_fail_op`. No `cpu_accel` message appeared in the
 kernel log. This is still mock-provider evidence only; it does not claim
 physical VFIO/IOMMUFD, real IOMMU enforcement, MMIO exposure, active-dataplane
 integration, or Phase 11 completion.
+
+## Mapping-lifecycle follow-up
+
+This change clears live provider mappings only after normal provider stop or
+the failed-path reset sequence. Successful teardown marks each mapping
+`REMOVED` and returns the device to `ATTACHED` when no live mapping remains.
+An unmap failure marks that mapping `FAILED`, leaves it live, sets the device
+to `FAILED`, records the provider result, and makes the domain terminal error.
+Teardown attempts every live mapping and reports the first provider error.
+
+The focused lifecycle test verifies that a clean device returns to `ATTACHED`.
+The SMP user workload gains `--mock-device`, which attaches the mock provider
+and maps the first workload region before domain configuration. After a normal
+user-domain stop, it verifies zero live mappings. The companion
+`--mock-device-fail-unmap` option injects an `unmap_dma` provider failure and
+verifies `FAILED`, result `-EIO`, and one remaining live mapping.
+
+The helper dispatches MMIO mappings to `unmap_mmio`, but the mock provider
+still rejects MMIO admission. Consequently, lifecycle `unmap_mmio` fault
+coverage remains deferred until a test provider can create an MMIO mapping.
+
+| Mapping artifact | SHA-256 |
+|---|---|
+| `cpu_accel.ko` | `9ef00ac9492c7bb50816abc56c9b27dd12083747d45b66ffa8ddccadb76455d9` |
+| `test-uapi-lifecycle` | `f7ba60a4bbb67fe96a0f7f9c384f939ac15508212f601ee91b6f22b80dec0351` |
+| `cpu-accel-testctl` | `501b2fe6c43e0809dedc1819cdc54b1b2aaf43666530b9a2528c600950040323` |
+
+| Mapping gate | Result |
+|---|---|
+| Production-like `cpu_accel.ko` build | Pass |
+| Focused lifecycle and SMP workload tool builds | Pass |
+| `git diff --check` and strict checkpatch | Pass, 0 errors, 0 warnings, 0 checks |
+| Simon lifecycle, SMP mapping teardown, and `unmap_dma` fault | Pass at `2026-12-08T03:24:52Z` |
+| Simon region, ABI 26 contract, and ABI 23 regressions | Pass at `2026-12-08T03:24:52Z` |
+
+After the mapping gates, Simon reported kernel release
+`7.3.0-accel-tlbfix-00022-gbe74dc26bfdc-dirty`, `cpu_accel` refcount zero,
+and an empty `mock_provider_fail_op`. No `cpu_accel` message appeared in the
+kernel log. Remote evidence is retained at
+`/root/accel-phase11-mapping-lifecycle/results.log` with SHA-256
+`62ab1536d7ba2f32e45d6d344f30e68f05f9d24b4b5a4160a325c358255f337d`.
 
 ## Evidence
 

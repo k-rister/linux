@@ -458,9 +458,10 @@ static void test_device_domain_lifecycle(unsigned int cpu)
 	status.device_epoch = attach.device_epoch;
 	if (ioctl(handle.fd, CPU_ACCEL_IOC_DEVICE_STATUS, &status) < 0)
 		fail("get stopped device domain lifecycle status");
-	if (status.state != CPU_ACCEL_DEVICE_STATE_PREPARED ||
+	if (status.state != CPU_ACCEL_DEVICE_STATE_ATTACHED ||
+	    status.dma_mapping_count || status.mmio_mapping_count ||
 	    status.result) {
-		fprintf(stderr, "device did not return to prepared state\n");
+		fprintf(stderr, "device did not return to attached state\n");
 		exit(1);
 	}
 	if (cpu_accel_exit(&handle) < 0)

@@ -1476,6 +1476,37 @@ fail:
 	return ret;
 }
 
+static int cpu_accel_device_mappings_clear(struct cpu_accel_device *dev)
+{
+	unsigned int index;
+	int result = 0;
+
+	for (index = 0; index < ARRAY_SIZE(dev->device.mappings); index++) {
+		struct cpu_accel_device_mapping *mapping =
+			&dev->device.mappings[index];
+		int ret;
+
+		if (!mapping->live)
+			continue;
+		if (mapping->mapping_type == CPU_ACCEL_DEVICE_MAPPING_DMA)
+			ret = dev->device.ops->unmap_dma(dev, mapping);
+		else
+			ret = dev->device.ops->unmap_mmio(dev, mapping);
+		if (ret) {
+			mapping->mapping_state =
+				CPU_ACCEL_DEVICE_MAPPING_FAILED;
+			if (!result)
+				result = ret;
+			continue;
+		}
+
+		mapping->mapping_state = CPU_ACCEL_DEVICE_MAPPING_REMOVED;
+		mapping->live = false;
+	}
+
+	return result;
+}
+
 static int cpu_accel_device_terminal(struct cpu_accel_device *dev, bool failed)
 {
 	int ret;
@@ -1527,6 +1558,11 @@ static int cpu_accel_device_terminal(struct cpu_accel_device *dev, bool failed)
 	dev->device.state = CPU_ACCEL_DEVICE_STATE_PREPARED;
 	dev->device.result = 0;
 	dev->device.terminal_ns = ktime_get_ns();
+	ret = cpu_accel_device_mappings_clear(dev);
+	if (ret)
+		goto fail;
+
+	dev->device.state = CPU_ACCEL_DEVICE_STATE_ATTACHED;
 	return 0;
 
 fail:

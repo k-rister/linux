@@ -7,7 +7,8 @@ and runtime validation on Simon. It covers attach and detach, capabilities,
 status, complete-region DMA admission and bookkeeping, mapping information,
 the 16-mapping limit, duplicate-region rejection, reset cleanup, manager-death
 release, the internal provider-ops boundary, control-plane provider fault
-injection, and the focused compatibility regressions.
+injection, provider lifecycle integration, and the focused compatibility
+regressions.
 
 This is not a claim that Phase 11 is complete. The full matrix in
 `phase11-device-dma-design.md` still requires physical VFIO/IOMMUFD
@@ -99,8 +100,43 @@ capability reporting, DMA map, DMA unmap, MMIO map, and ownership release. The
 fault parameter is cleared after each case. After the follow-up gates, the
 module refcount was zero, `mock_provider_fail_op` was empty, and no
 `cpu_accel` message appeared in the kernel log. An unrelated boot-time SRSO
-mitigation warning remains present. The interrupt, quiesce, and reset provider
-hooks are not yet exercised by lifecycle integration.
+mitigation warning remains present.
+
+## Lifecycle-integration follow-up
+
+This change routes the mock provider through the existing domain lifecycle.
+Domain start now admits an attached mock device, masks interrupts before CPU
+activation, and moves the device to `ACTIVE`. Domain completion performs the
+normal begin-quiesce, mask, and end-quiesce sequence, then returns the device
+to `PREPARED`. Error completion performs the fail-stop mask, begin-quiesce,
+and reset sequence. A provider error records `FAILED` and the provider result
+without discarding the attachment. File release also fail-stops an attached
+device that is still `ACTIVE` or `QUIESCING`, covering manager death before a
+user domain reaches normal completion.
+
+The lifecycle test covers successful activation and stop plus fault injection
+for `mask_interrupts`, `begin_quiesce`, `end_quiesce`, and `reset`. Worker
+join no longer rejects an attached mock device.
+
+| Lifecycle artifact | SHA-256 |
+|---|---|
+| `cpu_accel.ko` | `06df98bde0770151098aee765bed370620705fdec510d689280b0f761cdbbeb5` |
+| `test-uapi-lifecycle` | `6e88e6a06149ff80bb529e79bd37f0698d2982849470cbc618bf22ee5f668b3f` |
+
+| Lifecycle gate | Result |
+|---|---|
+| Production-like `cpu_accel.ko` build with Simon-matching vermagic | Pass |
+| Focused `test-uapi-lifecycle` build | Pass |
+| `git diff --check` and strict checkpatch | Pass, 0 errors, 0 warnings, 0 checks |
+| Simon lifecycle activation, stop, and provider fault matrix | Pass at `2026-12-08T02:47:54Z` |
+| Simon region, ABI 26 contract, and ABI 23 regressions | Pass at `2026-12-08T02:47:54Z` |
+
+After the lifecycle gates, Simon reported kernel release
+`7.3.0-accel-tlbfix-00022-gbe74dc26bfdc-dirty`, `cpu_accel` refcount zero,
+and an empty `mock_provider_fail_op`. No `cpu_accel` message appeared in the
+kernel log. This is still mock-provider evidence only; it does not claim
+physical VFIO/IOMMUFD, real IOMMU enforcement, MMIO exposure, active-dataplane
+integration, or Phase 11 completion.
 
 ## Evidence
 

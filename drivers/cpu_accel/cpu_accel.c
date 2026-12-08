@@ -1444,6 +1444,98 @@ static int cpu_accel_device_clear(struct cpu_accel_device *dev)
 	return 0;
 }
 
+static int cpu_accel_device_activate(struct cpu_accel_device *dev)
+{
+	int ret;
+
+	if (!dev->device.attached)
+		return 0;
+	if (dev->device.state == CPU_ACCEL_DEVICE_STATE_ACTIVE)
+		return 0;
+	if (dev->device.state == CPU_ACCEL_DEVICE_STATE_FAILED)
+		return dev->device.result ? dev->device.result : -EIO;
+	if (dev->device.state != CPU_ACCEL_DEVICE_STATE_ATTACHED &&
+	    dev->device.state != CPU_ACCEL_DEVICE_STATE_PREPARED)
+		return -EINVAL;
+
+	if (dev->device.ops && dev->device.ops->mask_interrupts) {
+		ret = dev->device.ops->mask_interrupts(dev);
+		if (ret)
+			goto fail;
+	}
+
+	dev->device.state = CPU_ACCEL_DEVICE_STATE_ACTIVE;
+	dev->device.result = 0;
+	dev->device.active_ns = ktime_get_ns();
+	return 0;
+
+fail:
+	dev->device.state = CPU_ACCEL_DEVICE_STATE_FAILED;
+	dev->device.result = ret;
+	dev->device.terminal_ns = ktime_get_ns();
+	return ret;
+}
+
+static int cpu_accel_device_terminal(struct cpu_accel_device *dev, bool failed)
+{
+	int ret;
+
+	if (!dev->device.attached)
+		return 0;
+	if (dev->device.state == CPU_ACCEL_DEVICE_STATE_FAILED)
+		return dev->device.result ? dev->device.result : -EIO;
+	if (dev->device.state != CPU_ACCEL_DEVICE_STATE_ACTIVE &&
+	    dev->device.state != CPU_ACCEL_DEVICE_STATE_QUIESCING)
+		return 0;
+
+	if (failed) {
+		if (dev->device.ops && dev->device.ops->mask_interrupts) {
+			ret = dev->device.ops->mask_interrupts(dev);
+			if (ret)
+				goto fail;
+		}
+		if (dev->device.ops && dev->device.ops->begin_quiesce) {
+			ret = dev->device.ops->begin_quiesce(dev);
+			if (ret)
+				goto fail;
+			dev->device.state = CPU_ACCEL_DEVICE_STATE_QUIESCING;
+		}
+		if (dev->device.ops && dev->device.ops->reset) {
+			ret = dev->device.ops->reset(dev);
+			if (ret)
+				goto fail;
+		}
+	} else {
+		if (dev->device.ops && dev->device.ops->begin_quiesce) {
+			ret = dev->device.ops->begin_quiesce(dev);
+			if (ret)
+				goto fail;
+			dev->device.state = CPU_ACCEL_DEVICE_STATE_QUIESCING;
+		}
+		if (dev->device.ops && dev->device.ops->mask_interrupts) {
+			ret = dev->device.ops->mask_interrupts(dev);
+			if (ret)
+				goto fail;
+		}
+		if (dev->device.ops && dev->device.ops->end_quiesce) {
+			ret = dev->device.ops->end_quiesce(dev);
+			if (ret)
+				goto fail;
+		}
+	}
+
+	dev->device.state = CPU_ACCEL_DEVICE_STATE_PREPARED;
+	dev->device.result = 0;
+	dev->device.terminal_ns = ktime_get_ns();
+	return 0;
+
+fail:
+	dev->device.state = CPU_ACCEL_DEVICE_STATE_FAILED;
+	dev->device.result = ret;
+	dev->device.terminal_ns = ktime_get_ns();
+	return ret;
+}
+
 static int cpu_accel_device_check(struct cpu_accel_device *dev, u64 epoch)
 {
 	if (dev->selected_abi != CPU_ACCEL_ABI_VERSION)
@@ -2250,6 +2342,19 @@ static void cpu_accel_domain_try_finish(struct cpu_accel_device *dev)
 		else if (worker_state == CPU_ACCEL_STATE_STOPPED &&
 			 state == CPU_ACCEL_STATE_COMPLETE)
 			state = CPU_ACCEL_STATE_STOPPED;
+	}
+
+	{
+		bool device_failed = state == CPU_ACCEL_STATE_ERROR ||
+			state == CPU_ACCEL_STATE_WATCHDOG ||
+			state == CPU_ACCEL_STATE_ESCAPED;
+		int device_ret = cpu_accel_device_terminal(dev, device_failed);
+
+		if (device_ret) {
+			if (!result)
+				result = device_ret;
+			state = CPU_ACCEL_STATE_ERROR;
+		}
 	}
 
 	dev->domain_result = result;
@@ -3446,6 +3551,10 @@ static int cpu_accel_lifecycle_exit(struct cpu_accel_device *dev)
 		cpu_accel_region_recover(worker);
 	}
 	cpu_accel_domain_release_resources(dev);
+	if (dev->device.attached &&
+	    (dev->device.state == CPU_ACCEL_DEVICE_STATE_ACTIVE ||
+	     dev->device.state == CPU_ACCEL_DEVICE_STATE_QUIESCING))
+		cpu_accel_device_terminal(dev, true);
 	cpu_accel_domain_try_finish(dev);
 	return ret;
 }
@@ -4189,8 +4298,6 @@ static int cpu_accel_domain_start_locked(struct cpu_accel_device *dev)
 	if (dev->selected_abi < CPU_ACCEL_ABI_DOMAIN_VERSION ||
 	    !dev->configured)
 		return -EOPNOTSUPP;
-	if (dev->device.attached)
-		return -EBUSY;
 	if (READ_ONCE(dev->shared->state) == CPU_ACCEL_STATE_READY ||
 	    READ_ONCE(dev->shared->state) == CPU_ACCEL_STATE_RUNNING)
 		return -EBUSY;
@@ -4232,6 +4339,11 @@ static int cpu_accel_domain_start_locked(struct cpu_accel_device *dev)
 		}
 	}
 	cpus_read_unlock();
+	if (ret) {
+		cpu_accel_domain_release_resources(dev);
+		return ret;
+	}
+	ret = cpu_accel_device_activate(dev);
 	if (ret) {
 		cpu_accel_domain_release_resources(dev);
 		return ret;
@@ -4456,8 +4568,6 @@ static int cpu_accel_domain_worker_join_locked(
 	     CPU_ACCEL_WORKLOAD_USER_PIPELINE && !dev->queue_configured) ||
 	    current->mm == dev->companion_mm)
 		return -EOPNOTSUPP;
-	if (dev->device.attached)
-		return -EBUSY;
 	if (join->reserved)
 		return -EINVAL;
 	for (index = 0; index < dev->domain_config.cpu_count; index++) {

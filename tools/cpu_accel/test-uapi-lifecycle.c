@@ -64,6 +64,24 @@ static void set_activation_fail_worker(uint32_t worker_index)
 	}
 }
 
+static void set_mock_provider_fail_op(const char *operation)
+{
+	const char *path =
+		"/sys/module/cpu_accel/parameters/mock_provider_fail_op";
+	FILE *parameter = fopen(path, "w");
+	int write_result;
+	int close_result;
+
+	if (!parameter)
+		fail("set mock provider failure operation");
+	write_result = fprintf(parameter, "%s\n", operation ? operation : "");
+	close_result = fclose(parameter);
+	if (write_result < 0 || close_result) {
+		errno = errno ? errno : EIO;
+		fail("set mock provider failure operation");
+	}
+}
+
 static unsigned int test_target_cpu(void)
 {
 	cpu_set_t allowed;
@@ -382,6 +400,215 @@ static void test_device_manager_death(void)
 	cpu_accel_close(&handle);
 }
 
+static void wait_for_domain_terminal(struct cpu_accel_handle *handle,
+				     struct cpu_accel_domain_status *status)
+{
+	for (;;) {
+		if (cpu_accel_domain_status(handle, status) < 0)
+			fail("get device domain status");
+		if (terminal_state(status->state))
+			return;
+		usleep(1000);
+	}
+}
+
+static void test_device_domain_lifecycle(unsigned int cpu)
+{
+	struct cpu_accel_domain_config config = {
+		.cpu_count = 1,
+		.flags = CPU_ACCEL_FLAG_IRQS_OFF,
+		.workload = CPU_ACCEL_WORKLOAD_TIMESTAMP,
+		.duration_ns = 100000000,
+		.period_ns = 1000000,
+		.cpus = { cpu },
+	};
+	struct cpu_accel_device_attach attach = {
+		.iommufd = -1,
+		.device_fd = -1,
+		.provider = CPU_ACCEL_DEVICE_PROVIDER_MOCK,
+	};
+	struct cpu_accel_device_status status = {};
+	struct cpu_accel_domain_status domain_status = {};
+	struct cpu_accel_handle handle;
+
+	if (cpu_accel_open(&handle) < 0)
+		fail("open device domain lifecycle test");
+	if (cpu_accel_domain_config(&handle, &config) < 0)
+		fail("configure device domain lifecycle test");
+	if (ioctl(handle.fd, CPU_ACCEL_IOC_DEVICE_ATTACH, &attach) < 0)
+		fail("attach device domain lifecycle test device");
+	if (cpu_accel_domain_start(&handle) < 0)
+		fail("start device domain lifecycle test");
+
+	status.device_epoch = attach.device_epoch;
+	if (ioctl(handle.fd, CPU_ACCEL_IOC_DEVICE_STATUS, &status) < 0)
+		fail("get active device domain lifecycle status");
+	if (status.state != CPU_ACCEL_DEVICE_STATE_ACTIVE) {
+		fprintf(stderr, "device did not enter active state\n");
+		exit(1);
+	}
+
+	wait_for_domain_terminal(&handle, &domain_status);
+	if (domain_status.state != CPU_ACCEL_STATE_COMPLETE ||
+	    domain_status.result) {
+		fprintf(stderr, "device domain lifecycle test failed\n");
+		exit(1);
+	}
+
+	status.device_epoch = attach.device_epoch;
+	if (ioctl(handle.fd, CPU_ACCEL_IOC_DEVICE_STATUS, &status) < 0)
+		fail("get stopped device domain lifecycle status");
+	if (status.state != CPU_ACCEL_DEVICE_STATE_PREPARED ||
+	    status.result) {
+		fprintf(stderr, "device did not return to prepared state\n");
+		exit(1);
+	}
+	if (cpu_accel_exit(&handle) < 0)
+		fail("exit device domain lifecycle test");
+	if (cpu_accel_reset(&handle) < 0)
+		fail("reset device domain lifecycle test");
+	cpu_accel_close(&handle);
+}
+
+static void test_device_activation_failure(unsigned int cpu)
+{
+	struct cpu_accel_domain_config config = {
+		.cpu_count = 1,
+		.flags = CPU_ACCEL_FLAG_IRQS_OFF,
+		.workload = CPU_ACCEL_WORKLOAD_TIMESTAMP,
+		.duration_ns = 100000000,
+		.period_ns = 1000000,
+		.cpus = { cpu },
+	};
+	struct cpu_accel_device_attach attach = {
+		.iommufd = -1,
+		.device_fd = -1,
+		.provider = CPU_ACCEL_DEVICE_PROVIDER_MOCK,
+	};
+	struct cpu_accel_device_status status = {};
+	struct cpu_accel_handle handle;
+
+	if (cpu_accel_open(&handle) < 0)
+		fail("open device activation failure test");
+	if (cpu_accel_domain_config(&handle, &config) < 0)
+		fail("configure device activation failure test");
+	if (ioctl(handle.fd, CPU_ACCEL_IOC_DEVICE_ATTACH, &attach) < 0)
+		fail("attach device activation failure test device");
+	set_mock_provider_fail_op("mask_interrupts");
+	errno = 0;
+	if (cpu_accel_domain_start(&handle) == 0 || errno != EIO)
+		fail("start device activation failure test");
+	set_mock_provider_fail_op(NULL);
+
+	status.device_epoch = attach.device_epoch;
+	if (ioctl(handle.fd, CPU_ACCEL_IOC_DEVICE_STATUS, &status) < 0)
+		fail("get device activation failure status");
+	if (status.state != CPU_ACCEL_DEVICE_STATE_FAILED ||
+	    status.result != -EIO) {
+		fprintf(stderr, "invalid device activation failure status\n");
+		exit(1);
+	}
+	if (cpu_accel_exit(&handle) < 0)
+		fail("exit device activation failure test");
+	if (cpu_accel_reset(&handle) < 0)
+		fail("reset device activation failure test");
+	cpu_accel_close(&handle);
+}
+
+static void test_device_terminal_failure(unsigned int cpu,
+					 const char *operation)
+{
+	struct cpu_accel_domain_config config = {
+		.cpu_count = 1,
+		.flags = CPU_ACCEL_FLAG_IRQS_OFF,
+		.workload = CPU_ACCEL_WORKLOAD_TIMESTAMP,
+		.duration_ns = 500000000,
+		.period_ns = 1000000,
+		.cpus = { cpu },
+	};
+	struct cpu_accel_device_attach attach = {
+		.iommufd = -1,
+		.device_fd = -1,
+		.provider = CPU_ACCEL_DEVICE_PROVIDER_MOCK,
+	};
+	struct cpu_accel_device_status status = {};
+	struct cpu_accel_domain_status domain_status = {};
+	struct cpu_accel_handle handle;
+
+	if (cpu_accel_open(&handle) < 0)
+		fail("open device terminal failure test");
+	if (cpu_accel_domain_config(&handle, &config) < 0)
+		fail("configure device terminal failure test");
+	if (ioctl(handle.fd, CPU_ACCEL_IOC_DEVICE_ATTACH, &attach) < 0)
+		fail("attach device terminal failure test device");
+	if (cpu_accel_domain_start(&handle) < 0)
+		fail("start device terminal failure test");
+	set_mock_provider_fail_op(operation);
+	wait_for_domain_terminal(&handle, &domain_status);
+	set_mock_provider_fail_op(NULL);
+
+	status.device_epoch = attach.device_epoch;
+	if (ioctl(handle.fd, CPU_ACCEL_IOC_DEVICE_STATUS, &status) < 0)
+		fail("get device terminal failure status");
+	if (status.state != CPU_ACCEL_DEVICE_STATE_FAILED ||
+	    status.result != -EIO) {
+		fprintf(stderr, "invalid device terminal failure status\n");
+		exit(1);
+	}
+	if (cpu_accel_exit(&handle) < 0)
+		fail("exit device terminal failure test");
+	if (cpu_accel_reset(&handle) < 0)
+		fail("reset device terminal failure test");
+	cpu_accel_close(&handle);
+}
+
+static void test_device_reset_failure(unsigned int cpu)
+{
+	struct cpu_accel_domain_config config = {
+		.cpu_count = 1,
+		.flags = CPU_ACCEL_FLAG_IRQS_OFF,
+		.workload = CPU_ACCEL_WORKLOAD_TIMESTAMP,
+		.duration_ns = 100000000,
+		.period_ns = 1000000,
+		.cpus = { cpu },
+	};
+	struct cpu_accel_device_attach attach = {
+		.iommufd = -1,
+		.device_fd = -1,
+		.provider = CPU_ACCEL_DEVICE_PROVIDER_MOCK,
+	};
+	struct cpu_accel_device_status status = {};
+	struct cpu_accel_handle handle;
+
+	if (cpu_accel_open(&handle) < 0)
+		fail("open device reset failure test");
+	if (cpu_accel_domain_config(&handle, &config) < 0)
+		fail("configure device reset failure test");
+	if (ioctl(handle.fd, CPU_ACCEL_IOC_DEVICE_ATTACH, &attach) < 0)
+		fail("attach device reset failure test device");
+	set_mock_provider_fail_op("reset");
+	set_activation_fail_worker(0);
+	errno = 0;
+	if (cpu_accel_domain_start(&handle) == 0 || errno != ENOMEM)
+		fail("start device reset failure test");
+	set_activation_fail_worker(UINT32_MAX);
+	set_mock_provider_fail_op(NULL);
+
+	status.device_epoch = attach.device_epoch;
+	if (ioctl(handle.fd, CPU_ACCEL_IOC_DEVICE_STATUS, &status) < 0)
+		fail("get device reset failure status");
+	if (status.state != CPU_ACCEL_DEVICE_STATE_FAILED ||
+	    status.result != -EIO) {
+		fprintf(stderr, "invalid device reset failure status\n");
+		exit(1);
+	}
+	if (cpu_accel_exit(&handle) < 0)
+		fail("exit device reset failure test");
+	if (cpu_accel_reset(&handle) < 0)
+		fail("reset device reset failure test");
+	cpu_accel_close(&handle);
+}
+
 static void test_smp_manager_crash(const unsigned int *cpus,
 				   unsigned int cpu_count)
 {
@@ -670,6 +897,11 @@ int main(int argc, char **argv)
 	}
 	test_device_reset();
 	test_device_manager_death();
+	test_device_domain_lifecycle(cpu);
+	test_device_activation_failure(cpu);
+	test_device_terminal_failure(cpu, "begin_quiesce");
+	test_device_terminal_failure(cpu, "end_quiesce");
+	test_device_reset_failure(cpu);
 	smp_cpu_count = parse_smp_cpus(smp_cpus);
 	if (smp_cpu_count) {
 		test_smp_activation_rollback(smp_cpus, smp_cpu_count);

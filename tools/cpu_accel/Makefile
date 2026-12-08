@@ -144,6 +144,9 @@ test-uapi-lifecycle: test-uapi-lifecycle.o libcpu_accel.o
 test-uapi-abi23-compat: test-uapi-abi23-compat.o
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
+test-vfio-admission: test-vfio-admission.o libcpu_accel.o
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
+
 test-uapi-sdk-fallback: test-uapi-sdk-fallback.o libcpu_accel.o
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
@@ -191,6 +194,7 @@ clean:
 		test-uapi-contract test-uapi-contract.o \
 		test-uapi-lifecycle test-uapi-lifecycle.o \
 		test-uapi-abi23-compat test-uapi-abi23-compat.o \
+		test-vfio-admission test-vfio-admission.o \
 		test-uapi-sdk-fallback test-uapi-sdk-fallback.o \
 		libcpu-accel-sdk-fallback.so \
 		cpu-accel-testctl.o libcpu_accel.o

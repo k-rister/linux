@@ -161,6 +161,12 @@ This profile is not a substitute for the required DMA scratchpad and poll-only
 mailbox. Active-domain admission remains unsupported until a device with those
 properties is selected and implemented.
 
+The admission harness is `tools/cpu_accel/test-vfio-admission`. The operator
+supplies the VFIO device-cdev path in `CPU_ACCEL_VFIO_CDEV` and optionally the
+IOMMUFD device path in `CPU_ACCEL_IOMMUFD_DEVICE` (default: `/dev/iommu`). The
+harness binds the cdev to a fresh IOMMUFD context, attaches it through ABI 26,
+verifies the zero-capability admission profile, and detaches it.
+
 The profile can be implemented either as a cpu-accel-side device-specific
 backend or as a reviewed VFIO device-operation extension. The choice is an
 open review question; silently treating `vfio_pci` reset or IRQ ioctls as a

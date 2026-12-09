@@ -427,6 +427,8 @@ static void test_device_domain_lifecycle(unsigned int cpu)
 		.device_fd = -1,
 		.provider = CPU_ACCEL_DEVICE_PROVIDER_MOCK,
 	};
+	struct cpu_accel_device_mmio_map mmio_map = {};
+	struct cpu_accel_device_mapping_ref mmio_ref = {};
 	struct cpu_accel_device_status status = {};
 	struct cpu_accel_domain_status domain_status = {};
 	struct cpu_accel_handle handle;
@@ -437,6 +439,16 @@ static void test_device_domain_lifecycle(unsigned int cpu)
 		fail("configure device domain lifecycle test");
 	if (ioctl(handle.fd, CPU_ACCEL_IOC_DEVICE_ATTACH, &attach) < 0)
 		fail("attach device domain lifecycle test device");
+
+	mmio_map.device_epoch = attach.device_epoch;
+	mmio_map.size_bytes = 4096;
+	mmio_map.bar_index = 0;
+	mmio_map.worker_index = 0;
+	if (ioctl(handle.fd, CPU_ACCEL_IOC_DEVICE_MMIO_MAP, &mmio_map) < 0)
+		fail("map device domain MMIO region");
+	mmio_ref.device_epoch = attach.device_epoch;
+	mmio_ref.mapping_id = mmio_map.mapping_id;
+
 	if (cpu_accel_domain_start(&handle) < 0)
 		fail("start device domain lifecycle test");
 
@@ -445,6 +457,31 @@ static void test_device_domain_lifecycle(unsigned int cpu)
 		fail("get active device domain lifecycle status");
 	if (status.state != CPU_ACCEL_DEVICE_STATE_ACTIVE) {
 		fprintf(stderr, "device did not enter active state\n");
+		exit(1);
+	}
+	if (status.mmio_mapping_count != 1) {
+		fprintf(stderr, "device did not preserve MMIO mapping count\n");
+		exit(1);
+	}
+
+	mmio_map.mapping_id = 0;
+	mmio_map.mmap_token = 0;
+	errno = 0;
+	expect_ioctl_failure("map MMIO while device domain is active",
+			     ioctl(handle.fd, CPU_ACCEL_IOC_DEVICE_MMIO_MAP,
+				   &mmio_map), EBUSY);
+	errno = 0;
+	expect_ioctl_failure("unmap MMIO while device domain is active",
+			     ioctl(handle.fd,
+				   CPU_ACCEL_IOC_DEVICE_MMIO_UNMAP,
+				   &mmio_ref), EBUSY);
+
+	status.device_epoch = attach.device_epoch;
+	if (ioctl(handle.fd, CPU_ACCEL_IOC_DEVICE_STATUS, &status) < 0)
+		fail("get mutation-rejected device domain status");
+	if (status.state != CPU_ACCEL_DEVICE_STATE_ACTIVE ||
+	    status.mmio_mapping_count != 1) {
+		fprintf(stderr, "active device mapping state changed\n");
 		exit(1);
 	}
 

@@ -154,9 +154,9 @@ user-domain stop, it verifies zero live mappings. The companion
 `--mock-device-fail-unmap` option injects an `unmap_dma` provider failure and
 verifies `FAILED`, result `-EIO`, and one remaining live mapping.
 
-The helper dispatches MMIO mappings to `unmap_mmio`, but the mock provider
-still rejects MMIO admission. Consequently, lifecycle `unmap_mmio` fault
-coverage remains deferred until a test provider can create an MMIO mapping.
+The helper dispatches MMIO mappings to `unmap_mmio`. At this follow-up's
+revision, the mock provider still rejected MMIO admission, deferring lifecycle
+`unmap_mmio` fault coverage until a test provider could create an MMIO mapping.
 
 | Mapping artifact | SHA-256 |
 |---|---|
@@ -178,6 +178,40 @@ and an empty `mock_provider_fail_op`. No `cpu_accel` message appeared in the
 kernel log. Remote evidence is retained at
 `/root/accel-phase11-mapping-lifecycle/results.log` with SHA-256
 `62ab1536d7ba2f32e45d6d344f30e68f05f9d24b4b5a4160a325c358255f337d`.
+
+## Mock MMIO follow-up
+
+The mock provider now advertises a synthetic 4096-byte BAR 0, 16 MMIO mapping
+slots, and a synthetic mapping token. The ABI contract test covers capability
+reporting, invalid size and BAR admission, invalid worker selection, provider
+map and unmap failures, mapping info, state transitions, and all 16 mapping
+slots followed by an `EBUSY` result for the 17th request.
+
+The lifecycle test maps one MMIO entry before activation, verifies a live
+count after the device becomes `ACTIVE`, rejects both active map and unmap
+requests with `EBUSY`, confirms the count remains one, and waits for normal
+domain completion. This is control-plane immutability evidence only; it does
+not install an MMIO mapping in a sealed worker page table.
+
+| Mock MMIO artifact | SHA-256 |
+|---|---|
+| `cpu_accel.ko` | `0c67460d9f8df478811089e32d54c415d8077a11199025f15cf1c88819031d2d` |
+| `test-uapi-contract` | `a7486c822aba7f7676cc1b597470676497f3fb99f0e47b94d59e861dfe07be92` |
+| `test-uapi-lifecycle` | `2d7129184d0316a5f6152d6241e5e8f746a38217d7f9916b1aae0020614c1370` |
+
+| Mock MMIO gate | Result |
+|---|---|
+| Simon-config module build | Pass |
+| Focused contract and lifecycle tool builds | Pass |
+| `git diff --check` and strict checkpatch | Pass, 0 errors, 0 warnings, 0 checks |
+| Simon ABI 26 contract with mock MMIO and limit coverage | Pass at `2026-12-09T17:23:17Z` |
+| Simon active MMIO map/unmap immutability | Pass at `2026-12-09T17:30:22Z` |
+| Simon module refcount, failure parameter, and dmesg check | Pass with refcount 0, empty failure parameter, and no `cpu_accel` dmesg match |
+
+Remote evidence is retained in
+`/root/accel-phase11-vfio-r3-7.3.0-accel-phase11-vfio-3` as
+`results-mock-mmio-r3.log`, `results-mock-mmio-limit-r3.log`, and
+`results-active-mmio-r3-final.log`.
 
 ## Evidence
 

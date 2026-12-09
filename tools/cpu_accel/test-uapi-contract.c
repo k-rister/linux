@@ -637,10 +637,12 @@ static void test_device_mapping_limits(struct cpu_accel_handle *handle)
 	};
 	struct cpu_accel_device_capabilities capabilities = {};
 	struct cpu_accel_device_dma_map dma_map = {};
+	struct cpu_accel_device_mmio_map mmio_map = {};
 	struct cpu_accel_device_status status = {};
 	struct cpu_accel_device_mapping_ref mapping_ref = {};
 	struct cpu_accel_device_ref detach = {};
 	uint32_t mapping_ids[CPU_ACCEL_MAX_DEVICE_DMA_MAPPINGS];
+	uint32_t mmio_mapping_ids[CPU_ACCEL_MAX_DEVICE_MMIO_MAPPINGS];
 	unsigned int index;
 
 	for (index = 0; index < region_count; index++) {
@@ -708,6 +710,50 @@ static void test_device_mapping_limits(struct cpu_accel_handle *handle)
 		if (ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_DMA_UNMAP,
 			  &mapping_ref) < 0)
 			fail("unmap DMA mapping-limit region");
+	}
+
+	mmio_map.device_epoch = attach.device_epoch;
+	mmio_map.size_bytes = 4096;
+	mmio_map.bar_index = 0;
+	mmio_map.worker_index = 0;
+	for (index = 0; index <= CPU_ACCEL_MAX_DEVICE_MMIO_MAPPINGS;
+	     index++) {
+		mmio_map.mapping_id = 0;
+		mmio_map.mmap_token = 0;
+		errno = 0;
+		if (index < CPU_ACCEL_MAX_DEVICE_MMIO_MAPPINGS) {
+			if (ioctl(handle->fd,
+				  CPU_ACCEL_IOC_DEVICE_MMIO_MAP,
+				  &mmio_map) < 0)
+				fail("map MMIO mapping-limit region");
+			if (!mmio_map.mapping_id) {
+				fprintf(stderr,
+					"MMIO mapping-limit mapping ID was not returned\n");
+				exit(1);
+			}
+			mmio_mapping_ids[index] = mmio_map.mapping_id;
+		} else {
+			expect_ioctl_failure("exceed MMIO mapping limit",
+					     ioctl(handle->fd,
+						   CPU_ACCEL_IOC_DEVICE_MMIO_MAP,
+						   &mmio_map), EBUSY);
+		}
+	}
+
+	if (ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_STATUS, &status) < 0)
+		fail("get MMIO mapping-limit device status");
+	if (status.mmio_mapping_count !=
+	    CPU_ACCEL_MAX_DEVICE_MMIO_MAPPINGS) {
+		fprintf(stderr, "invalid MMIO mapping-limit count\n");
+		exit(1);
+	}
+
+	mapping_ref.device_epoch = attach.device_epoch;
+	for (index = 0; index < CPU_ACCEL_MAX_DEVICE_MMIO_MAPPINGS; index++) {
+		mapping_ref.mapping_id = mmio_mapping_ids[index];
+		if (ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_MMIO_UNMAP,
+			  &mapping_ref) < 0)
+			fail("unmap MMIO mapping-limit region");
 	}
 
 	detach.device_epoch = attach.device_epoch;

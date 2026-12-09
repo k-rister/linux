@@ -157,6 +157,13 @@ or control-plane operations. Simon's `2e:00.0` instance is isolated in IOMMU
 group 30 and is suitable only for descriptor, context, and exclusive-ownership
 validation.
 
+This dummy function is not resettable: FLR never becomes ready and secondary
+bus reset leaves configuration-space accesses unreliable. The PCI quirk for
+`1022:148a` therefore disables both reset methods. That is acceptable only for
+this admission-only function because it has no MMIO, DMA, MSI, or MSI-X
+resources to clean up; a device with any of those resources must remain
+resettable.
+
 This profile is not a substitute for the required DMA scratchpad and poll-only
 mailbox. Active-domain admission remains unsupported until a device with those
 properties is selected and implemented.
@@ -225,6 +232,7 @@ The core adapter is implemented and covered by software gates:
 * one-attachment-per-VFIO-device enforcement;
 * an admission-only exact-device profile for the AMD `1022:148a` dummy
   function;
+* a physical-device admission smoke test on Simon's AMD `1022:148a` function;
 * validation-only fixed-DMA admission with page-for-page region comparison;
 * generic mapping immutability while the domain is not idle;
 * strict checkpatch, focused userspace tool builds, `W=1` object builds, and a
@@ -236,9 +244,11 @@ The remaining gaps are deliberate:
   selected or validated;
 * interrupt, quiesce, reset, MMIO, and active-dataplane operations remain
   unsupported;
-* the physical-device validation matrix has not been run;
+* the full physical-device validation matrix has not been run; only the
+  admission smoke test has passed;
 * the exported VFIO helper and wider manager-authority model are not
-  upstream-ready without subsystem review.
+  upstream-ready without subsystem review. This research prototype intentionally
+  does not use maintainer review as a completion gate.
 
 ## Validation matrix
 

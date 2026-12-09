@@ -1463,6 +1463,20 @@ static void usage(FILE *stream, const char *program)
 		program, program, program, program, program);
 }
 
+static int cpu_accel_expect_ioctl_error(const char *message, int fd,
+					unsigned long request, void *argument,
+					int expected_errno)
+{
+	int result = ioctl(fd, request, argument);
+
+	if (result == -1 && errno == expected_errno)
+		return 0;
+	if (result != -1)
+		errno = EINVAL;
+	perror(message);
+	return -1;
+}
+
 static int set_mock_provider_fail_op(const char *operation)
 {
 	const char *path =
@@ -2862,6 +2876,8 @@ static int run_smp_user_workload(const struct cpu_accel_config *requested,
 		.provider = CPU_ACCEL_DEVICE_PROVIDER_MOCK,
 	};
 	struct cpu_accel_device_dma_map dma_map = {};
+	struct cpu_accel_device_dma_map active_dma_map = {};
+	struct cpu_accel_device_mapping_ref dma_map_ref = {};
 	struct cpu_accel_device_status device_status = {};
 	struct cpu_accel_region_create region_create = {};
 	struct cpu_accel_region_ref region_ref = {};
@@ -3167,6 +3183,37 @@ static int run_smp_user_workload(const struct cpu_accel_config *requested,
 			goto out_stop;
 		}
 		nanosleep(&poll_delay, NULL);
+	}
+
+	if (mock_device) {
+		active_dma_map = dma_map;
+		active_dma_map.mapping_id = 0;
+		active_dma_map.iova += page_size;
+		dma_map_ref = (struct cpu_accel_device_mapping_ref){
+			.device_epoch = dma_map.device_epoch,
+			.mapping_id = dma_map.mapping_id,
+		};
+		if (cpu_accel_expect_ioctl_error("map active SMP mock DMA",
+						 handle.fd, CPU_ACCEL_IOC_DEVICE_DMA_MAP,
+						 &active_dma_map, EBUSY))
+			goto out_stop;
+		if (cpu_accel_expect_ioctl_error("unmap active SMP mock DMA",
+						 handle.fd, CPU_ACCEL_IOC_DEVICE_DMA_UNMAP,
+						 &dma_map_ref, EBUSY))
+			goto out_stop;
+
+		device_status.device_epoch = dma_map.device_epoch;
+		if (ioctl(handle.fd, CPU_ACCEL_IOC_DEVICE_STATUS,
+			  &device_status) < 0) {
+			perror("get active SMP mock device status");
+			goto out_stop;
+		}
+		if (device_status.state != CPU_ACCEL_DEVICE_STATE_ACTIVE ||
+		    device_status.dma_mapping_count != 1) {
+			fprintf(stderr,
+				"SMP mock device DMA state changed while active\n");
+			goto out_stop;
+		}
 	}
 
 	if (expected_failure) {

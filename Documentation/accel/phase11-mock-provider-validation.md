@@ -213,6 +213,35 @@ Remote evidence is retained in
 `results-mock-mmio-r3.log`, `results-mock-mmio-limit-r3.log`, and
 `results-active-mmio-r3-final.log`.
 
+## Active DMA follow-up
+
+The SMP mock-device workload maps its first workload region before activation,
+then waits for the domain to become `RUNNING`. It copies the valid DMA mapping
+descriptor, clears the returned mapping ID, advances the IOVA by one page, and
+expects an additional map request to fail with `EBUSY`. It also builds a
+mapping reference for the original map and expects an active unmap request to
+fail with `EBUSY`. Device status must remain `ACTIVE` with one live DMA mapping
+before the workload continues through its normal stop path.
+
+| Active DMA artifact | SHA-256 |
+|---|---|
+| `cpu_accel.ko` | `0c67460d9f8df478811089e32d54c415d8077a11199025f15cf1c88819031d2d` |
+| `cpu-accel-testctl` | `c32de1bfd99c5f24736295946f6fecdc38139f55778fdeac6f21a9dbe9cb97c2` |
+| `results-active-dma-r3.log` | `d45a3f13beb5d0192adec015d9b45964c13f764eacc579b488794153bd6fc02b` |
+
+| Active DMA gate | Result |
+|---|---|
+| Local `cpu-accel-testctl` build | Pass |
+| `git diff --check` and strict checkpatch | Pass, 0 errors, 0 warnings, 0 checks |
+| Simon-config `SPHINXDIRS=accel htmldocs` | Pass |
+| Simon active DMA map/unmap immutability | Pass at `2026-12-09T19:11:38Z` |
+| Simon module refcount, failure parameter, and dmesg check | Pass with refcount 0, empty failure parameter, and an unchanged `cpu_accel` dmesg count |
+
+Remote evidence is retained in
+`/root/accel-phase11-vfio-r3-7.3.0-accel-phase11-vfio-3/results-active-dma-r3.log`.
+This is active control-plane immutability evidence only; it does not claim real
+physical DMA, active MMIO exposure, or an active device dataplane.
+
 ## Evidence
 
 Canonical remote evidence is retained under `/root/accel-phase11`:

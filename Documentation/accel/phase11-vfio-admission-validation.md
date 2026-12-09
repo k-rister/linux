@@ -7,18 +7,19 @@ test for the ABI 26 cpu-accel provider and the follow-on negative-state
 validation. It covers the AMD Starship/Matisse dummy function, VFIO
 device-cdev acquisition, IOMMUFD binding, provider attachment,
 zero-capability reporting, detachment, descriptor and context rejection, and
-duplicate-attachment rejection.
+duplicate-attachment rejection. It also verifies the singleton-manager
+exclusivity gate.
 
 This is not a claim that Phase 11 is complete. The full matrix in
-`phase11-vfio-iommufd-adapter-design.md` still requires descriptor identity,
-context identity, exclusive ownership, real DMA and MMIO behavior, interrupts,
-quiesce/reset faults, and an active dataplane.
+`phase11-vfio-iommufd-adapter-design.md` still requires the optional
+wrong-cdev case, real DMA and MMIO behavior, interrupts, quiesce/reset
+faults, and an active dataplane.
 
 ## Candidate
 
 - Host: Simon (`192.168.12.219`)
 - Branch: `codex/accelerator-v7.3-rebase`
-- Source base: `9df7fe1cbee3` plus the harness expansion in this record
+- Source base: `9df7fe1cbee3` plus the harness expansions in this record
 - Kernel release: `7.3.0-accel-phase11-vfio-3`
 - BLS entry: `accel-phase11-vfio-3`
 - Target: `0000:2e:00.0`, AMD `1022:148a`, IOMMU group 30
@@ -29,7 +30,7 @@ quiesce/reset faults, and an active dataplane.
 | Kernel image | `c44fecc72efeb381de9847ef31c58fef4024fd2837408640a12a62993ab1a143` |
 | Initramfs | `0000eb3874bbf7da499acc182e0f3ff375a738b6595411a71f1e2ad51b3997a4` |
 | Kernel config | `c0d23c40c3add2a26af57ae5d6c1255cd6e9bf7f4ea35035069f2d0875543dd4` |
-| `test-vfio-admission` | `11a27d7690713c55c5e1d56c7056308aec6e6147bb4bf0f29cf878bdec61af26` |
+| `test-vfio-admission` | `aa3a673c8562f10bf8db462a99c46c3e084cf8613f34690f62ab27bd2e238892` |
 | `cpu_accel.ko` | `77a8a65a1a0a67fc828a7389f9553489a10fb368188a047d1f81245b21500934` |
 
 The initramfs is a host-only XZ image with non-root-boot dracut modules
@@ -70,7 +71,7 @@ evidence is retained at:
 - `/root/accel-phase11-vfio-r3-7.3.0-accel-phase11-vfio-3/environment-r3.log`
   (`c69c8bd3493fc6a875a0683d5d7acab579783e84eedbca1112a968c36a27f9ca`)
 
-## Negative-state result
+## Negative-state and exclusivity result
 
 The expanded harness ran with:
 
@@ -93,8 +94,10 @@ for the remaining tests.
 | Stale descriptor rejected with `EBADF` | Pass |
 | Mismatched IOMMUFD context rejected with `EXDEV` | Pass |
 | Duplicate VFIO attachment rejected with `EBUSY` | Pass |
+| Second manager process rejected by singleton `/dev/cpu_accel` open with `EBUSY` | Pass |
 | Failed attachment attempts left the manager unattached | Pass |
 | Duplicate-attachment failure preserved admission capabilities | Pass |
+| Harness output `ADMISSION_EXCLUSIVE=PASS` | Pass |
 | Harness output `ADMISSION_NEGATIVE=PASS` | Pass |
 
 The optional wrong-cdev path was not exercised because no second isolated
@@ -103,6 +106,8 @@ evidence is retained at:
 
 - `/root/accel-phase11-vfio-r3-7.3.0-accel-phase11-vfio-3/results-negative-r3.log`
   (`db560f8c8f9df478846ef9d511ca17e955d76ee1991fd257e2f78663d2aafe2b`)
+- `/root/accel-phase11-vfio-r3-7.3.0-accel-phase11-vfio-3/results-exclusive-r3.log`
+  (`feab7843093966efb6dd68fc0b714d2de8ffc8e28eef08312cf37faf9dabb455`)
 
 ## Local validation
 
@@ -111,6 +116,8 @@ evidence is retained at:
 | Incremental kernel and module build with Simon's known-good config | Pass |
 | Focused `test-vfio-admission` build | Pass |
 | `git diff --check` | Pass |
+| Strict checkpatch on `test-vfio-admission.c` | Pass |
+| Accelerator Sphinx documentation build | Pass |
 
 This validation is research-prototype evidence only. It does not represent an
 upstream-ready VFIO subsystem change and does not substitute for the full

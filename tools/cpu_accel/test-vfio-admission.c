@@ -13,6 +13,7 @@
 #include <string.h>
 #include <stdint.h>
 #include <sys/ioctl.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static void fail(const char *message)
@@ -108,6 +109,7 @@ int main(void)
 	};
 	struct cpu_accel_device_ref detach = {};
 	struct cpu_accel_handle handle;
+	struct cpu_accel_handle exclusive_handle;
 	int iommufd;
 	int mismatched_iommufd;
 	int device_fd;
@@ -115,6 +117,8 @@ int main(void)
 	int non_vfio_fd;
 	int stale_fd;
 	int wrong_device_fd = -1;
+	pid_t exclusive_child;
+	int exclusive_status;
 
 	if (!device_path || !*device_path) {
 		fprintf(stderr,
@@ -190,6 +194,27 @@ int main(void)
 		fail("attach VFIO admission profile");
 
 	verify_admission_capabilities(&handle, attach.device_epoch);
+
+	exclusive_child = fork();
+	if (exclusive_child < 0)
+		fail("fork exclusive VFIO manager");
+	if (!exclusive_child) {
+		errno = 0;
+		if (cpu_accel_open(&exclusive_handle) == 0) {
+			cpu_accel_close(&exclusive_handle);
+			_exit(1);
+		}
+		if (errno != EBUSY)
+			_exit(1);
+		_exit(0);
+	}
+	if (waitpid(exclusive_child, &exclusive_status, 0) < 0)
+		fail("wait for exclusive VFIO manager");
+	if (!WIFEXITED(exclusive_status) || WEXITSTATUS(exclusive_status)) {
+		fprintf(stderr, "exclusive VFIO manager open was not rejected\n");
+		exit(1);
+	}
+	puts("ADMISSION_EXCLUSIVE=PASS");
 
 	{
 		struct cpu_accel_device_attach duplicate_attach = {

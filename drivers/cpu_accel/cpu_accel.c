@@ -344,6 +344,8 @@ static u64 cpu_accel_counter_delta(u64 end, u64 start)
 #define CPU_ACCEL_MAX_REGIONS		64U
 #define CPU_ACCEL_DEVICE_MOCK_IOVA_START	(1ULL << 30)
 #define CPU_ACCEL_DEVICE_MOCK_IOVA_END	((1ULL << 40) - 1)
+#define CPU_ACCEL_DEVICE_MOCK_MMIO_SIZE	PAGE_SIZE
+#define CPU_ACCEL_DEVICE_MOCK_MMIO_TOKEN_BASE	BIT_ULL(62)
 #define CPU_ACCEL_VFIO_PIN_CHUNK		64U
 
 struct cpu_accel_region_vma {
@@ -1647,10 +1649,10 @@ static int cpu_accel_mock_fill_capabilities(struct cpu_accel_device *dev,
 		.iova_end = CPU_ACCEL_DEVICE_MOCK_IOVA_END,
 		.iova_alignment = PAGE_SIZE,
 		.max_dma_mapping_bytes = 1ULL << 30,
-		.max_mmio_mapping_bytes = 0,
+		.max_mmio_mapping_bytes = CPU_ACCEL_DEVICE_MOCK_MMIO_SIZE,
 		.provider = CPU_ACCEL_DEVICE_PROVIDER_MOCK,
 		.max_dma_mappings = CPU_ACCEL_MAX_DEVICE_DMA_MAPPINGS,
-		.max_mmio_mappings = 0,
+		.max_mmio_mappings = CPU_ACCEL_MAX_DEVICE_MMIO_MAPPINGS,
 		.supported_dma_directions =
 			(1U << CPU_ACCEL_DMA_DIRECTION_TO_DEVICE) |
 			(1U << CPU_ACCEL_DMA_DIRECTION_FROM_DEVICE) |
@@ -1716,11 +1718,14 @@ static int cpu_accel_mock_map_mmio(struct cpu_accel_device *dev,
 	int ret = cpu_accel_mock_fault("map_mmio");
 
 	(void)dev;
-	(void)map;
-	(void)mapping;
 	if (ret)
 		return ret;
-	return -EOPNOTSUPP;
+	if (map->size_bytes != CPU_ACCEL_DEVICE_MOCK_MMIO_SIZE ||
+	    map->bar_index || map->worker_index >= CPU_ACCEL_MAX_WORKERS)
+		return -EINVAL;
+	mapping->mmap_token = CPU_ACCEL_DEVICE_MOCK_MMIO_TOKEN_BASE |
+			      mapping->mapping_id;
+	return 0;
 }
 
 static int cpu_accel_mock_unmap_mmio(struct cpu_accel_device *dev,
@@ -1729,10 +1734,9 @@ static int cpu_accel_mock_unmap_mmio(struct cpu_accel_device *dev,
 	int ret = cpu_accel_mock_fault("unmap_mmio");
 
 	(void)dev;
-	(void)mapping;
 	if (ret)
 		return ret;
-	return -EOPNOTSUPP;
+	return 0;
 }
 
 static int cpu_accel_mock_mask_interrupts(struct cpu_accel_device *dev)

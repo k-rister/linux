@@ -247,9 +247,9 @@ static void test_device_contract(struct cpu_accel_handle *handle)
 				   &attach), EINVAL);
 	attach.provider = CPU_ACCEL_DEVICE_PROVIDER_VFIO_IOMMUFD;
 	errno = 0;
-	expect_ioctl_failure("attach unimplemented VFIO provider",
+	expect_ioctl_failure("attach VFIO provider without descriptors",
 			     ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_ATTACH,
-				   &attach), EOPNOTSUPP);
+				   &attach), EINVAL);
 	attach.provider = CPU_ACCEL_DEVICE_PROVIDER_MOCK;
 	attach.iommufd = 0;
 	errno = 0;
@@ -321,7 +321,10 @@ static void test_device_contract(struct cpu_accel_handle *handle)
 	if (capabilities.provider != CPU_ACCEL_DEVICE_PROVIDER_MOCK ||
 	    capabilities.max_dma_mappings !=
 	    CPU_ACCEL_MAX_DEVICE_DMA_MAPPINGS ||
-	    capabilities.max_mmio_mappings ||
+	    capabilities.max_mmio_mappings !=
+	    CPU_ACCEL_MAX_DEVICE_MMIO_MAPPINGS ||
+	    capabilities.max_mmio_mapping_bytes != 4096 ||
+	    capabilities.max_bar_index != 0 ||
 	    capabilities.supported_dma_directions !=
 	    ((1U << CPU_ACCEL_DMA_DIRECTION_TO_DEVICE) |
 	     (1U << CPU_ACCEL_DMA_DIRECTION_FROM_DEVICE) |
@@ -470,6 +473,27 @@ static void test_device_contract(struct cpu_accel_handle *handle)
 				   &mapping_ref), EALREADY);
 
 	mmio_map.device_epoch = attach.device_epoch;
+	mmio_map.size_bytes = 4096;
+	mmio_map.bar_index = 0;
+	mmio_map.worker_index = 0;
+	mmio_map.size_bytes = 8192;
+	errno = 0;
+	expect_ioctl_failure("map MMIO with invalid size",
+			     ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_MMIO_MAP,
+				   &mmio_map), EINVAL);
+	mmio_map.size_bytes = 4096;
+	mmio_map.bar_index = 1;
+	errno = 0;
+	expect_ioctl_failure("map MMIO with invalid BAR index",
+			     ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_MMIO_MAP,
+				   &mmio_map), EINVAL);
+	mmio_map.bar_index = 0;
+	mmio_map.worker_index = CPU_ACCEL_MAX_WORKERS;
+	errno = 0;
+	expect_ioctl_failure("map MMIO with invalid worker",
+			     ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_MMIO_MAP,
+				   &mmio_map), EINVAL);
+	mmio_map.worker_index = 0;
 	set_mock_provider_fail_op("map_mmio");
 	errno = 0;
 	expect_ioctl_failure("map mock MMIO with provider failure",
@@ -477,9 +501,60 @@ static void test_device_contract(struct cpu_accel_handle *handle)
 				   &mmio_map), EIO);
 	set_mock_provider_fail_op(NULL);
 	errno = 0;
-	expect_ioctl_failure("map unsupported mock MMIO",
-			     ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_MMIO_MAP,
-				   &mmio_map), EOPNOTSUPP);
+	if (ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_MMIO_MAP,
+		  &mmio_map) < 0)
+		fail("map mock MMIO");
+	if (!mmio_map.mapping_id || !mmio_map.mmap_token) {
+		fprintf(stderr, "mock MMIO mapping outputs were not returned\n");
+		exit(1);
+	}
+
+	mapping_info.device_epoch = attach.device_epoch;
+	mapping_info.mapping_id = mmio_map.mapping_id;
+	if (ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_MAPPING_INFO,
+		  &mapping_info) < 0)
+		fail("get mock MMIO mapping info");
+	if (mapping_info.mapping_type != CPU_ACCEL_DEVICE_MAPPING_MMIO ||
+	    mapping_info.mapping_state != CPU_ACCEL_DEVICE_MAPPING_MAPPED ||
+	    mapping_info.size_bytes != mmio_map.size_bytes ||
+	    mapping_info.bar_index != mmio_map.bar_index ||
+	    mapping_info.worker_index != mmio_map.worker_index ||
+	    mapping_info.mmap_token != mmio_map.mmap_token) {
+		fprintf(stderr, "invalid mock MMIO mapping info\n");
+		exit(1);
+	}
+	if (ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_STATUS, &status) < 0)
+		fail("get mock MMIO device status");
+	if (status.mmio_mapping_count != 1) {
+		fprintf(stderr, "invalid mock MMIO mapping count\n");
+		exit(1);
+	}
+
+	mapping_ref.device_epoch = attach.device_epoch;
+	mapping_ref.mapping_id = mmio_map.mapping_id;
+	set_mock_provider_fail_op("unmap_mmio");
+	errno = 0;
+	expect_ioctl_failure("unmap mock MMIO with provider failure",
+			     ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_MMIO_UNMAP,
+				   &mapping_ref), EIO);
+	set_mock_provider_fail_op(NULL);
+	if (ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_MMIO_UNMAP,
+		  &mapping_ref) < 0)
+		fail("unmap mock MMIO");
+	if (ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_MAPPING_INFO,
+		  &mapping_info) < 0)
+		fail("get removed mock MMIO mapping info");
+	if (mapping_info.mapping_state !=
+	    CPU_ACCEL_DEVICE_MAPPING_REMOVED) {
+		fprintf(stderr, "mock MMIO mapping was not marked removed\n");
+		exit(1);
+	}
+	if (ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_STATUS, &status) < 0)
+		fail("get unmapped mock MMIO device status");
+	if (status.mmio_mapping_count) {
+		fprintf(stderr, "removed mock MMIO mapping remained live\n");
+		exit(1);
+	}
 
 	mapping_info.device_epoch = attach.device_epoch;
 	mapping_info.mapping_id = 1;

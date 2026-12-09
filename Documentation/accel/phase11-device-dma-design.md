@@ -3,8 +3,9 @@
 Date: 2026-12-07
 Branch: `codex/accelerator-v7.3-rebase`
 Status: approved design; ABI 26 objects, mock-provider control plane,
-	internal provider-ops boundary, and mock-provider fault injection are
-	implemented; no VFIO/IOMMUFD, MMIO exposure, SDK, or runtime integration
+	mock MMIO control-plane mapping, internal provider-ops boundary,
+	mock-provider fault injection, and VFIO/IOMMUFD admission are
+	implemented; no sealed-worker MMIO exposure, SDK, or runtime integration
 
 ## Objective
 
@@ -91,8 +92,9 @@ The current implementation defines that internal interface and routes mock
 attach validation, capability reporting, DMA and MMIO admission, DMA unmap,
 and ownership release through provider operations. The mock provider exposes
 a module parameter for injecting a failure into any provider operation; the
-ABI contract test covers the control-plane operations. The interrupt, quiesce,
-and reset hooks are present but not yet exercised by lifecycle integration.
+ABI contract test covers the control-plane operations, including a synthetic
+MMIO mapping token. Interrupt, quiesce, and reset hooks are exercised by
+lifecycle fault-injection tests.
 
 The first provider is a test-only in-kernel provider with no physical device.
 The VFIO/IOMMUFD provider is the first externally visible implementation. The

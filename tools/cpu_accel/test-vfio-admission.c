@@ -182,6 +182,7 @@ int main(void)
 		expect_attach_failure(&handle, iommufd, wrong_device_fd,
 				      EOPNOTSUPP,
 				      "reject unsupported VFIO device");
+		puts("ADMISSION_WRONG_CDEV=PASS");
 		close(wrong_device_fd);
 		wrong_device_fd = -1;
 	}

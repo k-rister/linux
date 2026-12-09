@@ -30,7 +30,7 @@ faults, and an active dataplane.
 | Kernel image | `c44fecc72efeb381de9847ef31c58fef4024fd2837408640a12a62993ab1a143` |
 | Initramfs | `0000eb3874bbf7da499acc182e0f3ff375a738b6595411a71f1e2ad51b3997a4` |
 | Kernel config | `c0d23c40c3add2a26af57ae5d6c1255cd6e9bf7f4ea35035069f2d0875543dd4` |
-| `test-vfio-admission` | `aa3a673c8562f10bf8db462a99c46c3e084cf8613f34690f62ab27bd2e238892` |
+| `test-vfio-admission` | `a042bc97d7aad0234e8e4e0ad2101a7db08e53ea2fa94e56431371b8d44fd4a2` |
 | `cpu_accel.ko` | `77a8a65a1a0a67fc828a7389f9553489a10fb368188a047d1f81245b21500934` |
 
 The initramfs is a host-only XZ image with non-root-boot dracut modules
@@ -94,10 +94,12 @@ for the remaining tests.
 | Stale descriptor rejected with `EBADF` | Pass |
 | Mismatched IOMMUFD context rejected with `EXDEV` | Pass |
 | Duplicate VFIO attachment rejected with `EBUSY` | Pass |
+| Unsupported VFIO device rejected with `EOPNOTSUPP` | Pass |
 | Second manager process rejected by singleton `/dev/cpu_accel` open with `EBUSY` | Pass |
 | Failed attachment attempts left the manager unattached | Pass |
 | Duplicate-attachment failure preserved admission capabilities | Pass |
 | Harness output `ADMISSION_EXCLUSIVE=PASS` | Pass |
+| Harness output `ADMISSION_WRONG_CDEV=PASS` | Pass |
 | Harness output `ADMISSION_NEGATIVE=PASS` | Pass |
 
 The optional wrong-cdev path was not exercised because no second isolated
@@ -108,6 +110,8 @@ evidence is retained at:
   (`db560f8c8f9df478846ef9d511ca17e955d76ee1991fd257e2f78663d2aafe2b`)
 - `/root/accel-phase11-vfio-r3-7.3.0-accel-phase11-vfio-3/results-exclusive-r3.log`
   (`feab7843093966efb6dd68fc0b714d2de8ffc8e28eef08312cf37faf9dabb455`)
+- `/root/accel-phase11-vfio-r3-7.3.0-accel-phase11-vfio-3/results-wrong-cdev-r3.log`
+  (`acfafe37d35af1d0f4bd92cf1da1f126eaef0bd9d2a332569081118adaa1de7b`)
 
 ## Local validation
 

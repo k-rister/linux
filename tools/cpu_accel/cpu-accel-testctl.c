@@ -57,6 +57,8 @@ struct cpu_accel_user_context {
 	unsigned long reclaim_bytes;
 	struct cpu_accel_shared *shared;
 	struct cpu_accel_workload_region *region;
+	void *mmio_mapping;
+	uint64_t mmio_size;
 	struct cpu_accel_spsc_queue *input_queue;
 	struct cpu_accel_spsc_queue *output_queue;
 	int fd;
@@ -432,6 +434,34 @@ static void cpu_accel_user_oslat(void *argument)
 			__builtin_unreachable();
 		}
 		cpu_relax();
+	}
+	if (context->mmio_mapping) {
+		uint8_t *mmio = context->mmio_mapping;
+		uint64_t mmio_store = 0x1234567890abcdefULL;
+		uint64_t mmio_load;
+		bool mmio_valid = true;
+
+		__atomic_store_n(mmio, 0xa5, __ATOMIC_RELAXED);
+		mmio_valid = mmio_valid &&
+			__atomic_load_n(mmio, __ATOMIC_RELAXED) == 0xa5;
+		__atomic_store_n((uint16_t *)(mmio + 1), 0x1234,
+				 __ATOMIC_RELAXED);
+		mmio_valid = mmio_valid &&
+			__atomic_load_n((uint16_t *)(mmio + 1),
+					__ATOMIC_RELAXED) == 0x1234;
+		__atomic_store_n((uint32_t *)(mmio + 3), 0x89abcdef,
+				 __ATOMIC_RELAXED);
+		mmio_valid = mmio_valid &&
+			__atomic_load_n((uint32_t *)(mmio + 3),
+					__ATOMIC_RELAXED) == 0x89abcdef;
+		__atomic_store_n((uint64_t *)(mmio + 7), mmio_store,
+				 __ATOMIC_RELAXED);
+		mmio_load = __atomic_load_n((uint64_t *)(mmio + 7),
+					    __ATOMIC_RELAXED);
+		mmio_valid = mmio_valid && mmio_load == mmio_store;
+		region->mmio_store_value = mmio_store;
+		region->mmio_load_value = mmio_load;
+		region->mmio_test_valid = mmio_valid;
 	}
 	start_tsc = cpu_accel_read_tsc_ordered();
 	prev = start_tsc;
@@ -1022,7 +1052,7 @@ static int cpu_accel_collect_unmap_ranges(
 	unsigned long rseq_start, unsigned long rseq_end,
 	unsigned long page_size)
 {
-	struct cpu_accel_user_keep_range keep[9] = {
+	struct cpu_accel_user_keep_range keep[10] = {
 		{ .start = image_start, .end = image_end },
 		{ .start = stack_start, .end = stack_end },
 		{ .start = (uintptr_t)handle->shared,
@@ -1045,6 +1075,10 @@ static int cpu_accel_collect_unmap_ranges(
 		  .end = context->output_queue ?
 			(uintptr_t)context->output_queue +
 			context->output_queue->region_size : 0 },
+		{ .start = (uintptr_t)context->mmio_mapping,
+		  .end = context->mmio_mapping ?
+			(uintptr_t)context->mmio_mapping +
+			context->mmio_size : 0 },
 	};
 	FILE *maps;
 	char *line = NULL;
@@ -1752,11 +1786,13 @@ static int run_user_worker_image(struct cpu_accel_handle *handle,
 				 uint64_t region_token, uint64_t region_size,
 				 uint64_t region_epoch,
 				 uint64_t worker_token,
+				 uint64_t mmio_token,
 				 const struct cpu_accel_user_pipeline_spec *pipeline)
 {
 	struct cpu_accel_user_context *context;
 	struct cpu_accel_region_create region_create = {};
 	struct cpu_accel_workload_region *owner_region = MAP_FAILED;
+	void *mmio_mapping = MAP_FAILED;
 	struct cpu_accel_spsc_queue *input_queue = NULL;
 	struct cpu_accel_spsc_queue *output_queue = NULL;
 	uintptr_t entry_ip;
@@ -1829,6 +1865,10 @@ static int run_user_worker_image(struct cpu_accel_handle *handle,
 		fprintf(stderr, "queue mappings require user-pipeline\n");
 		goto out;
 	}
+	if (mmio_token && !user_oslat) {
+		fprintf(stderr, "MMIO mapping requires user-oslat\n");
+		goto out;
+	}
 	if (pipeline && pipeline->input.present) {
 		input_queue = cpu_accel_user_queue_map(
 			handle, &pipeline->input, pipeline->worker_index - 1,
@@ -1869,6 +1909,23 @@ static int run_user_worker_image(struct cpu_accel_handle *handle,
 	    (size_t)page_size > SIZE_MAX / CPU_ACCEL_USER_PTE_TABLE_PAGES) {
 		fprintf(stderr, "invalid page size\n");
 		goto out;
+	}
+	if (mmio_token) {
+		mmio_mapping = mmap(NULL, (size_t)page_size,
+				    PROT_READ | PROT_WRITE, MAP_SHARED,
+				    handle->fd, mmio_token);
+		if (mmio_mapping == MAP_FAILED) {
+			perror("map mock device MMIO region");
+			goto out;
+		}
+		errno = 0;
+		if (mprotect(mmio_mapping, (size_t)page_size,
+			     PROT_READ | PROT_WRITE | PROT_EXEC) == 0 ||
+		    errno != EACCES) {
+			fprintf(stderr,
+				"mock device MMIO region permits execution\n");
+			goto out;
+		}
 	}
 	image_start = (uintptr_t)__start_cpu_accel_user_image;
 	image_end = (uintptr_t)__stop_cpu_accel_user_image;
@@ -1945,6 +2002,10 @@ static int run_user_worker_image(struct cpu_accel_handle *handle,
 
 	context = stack;
 	context->region = owner_region == MAP_FAILED ? NULL : owner_region;
+	context->mmio_mapping = mmio_mapping == MAP_FAILED ? NULL :
+		mmio_mapping;
+	context->mmio_size = context->mmio_mapping ?
+		(uint64_t)page_size : 0;
 	context->input_queue = input_queue;
 	context->output_queue = output_queue;
 	context->shared = worker_shared ? worker_shared :
@@ -2040,6 +2101,8 @@ out:
 		munmap(reclaim_mapping, reclaim_bytes);
 	if (owner_region != MAP_FAILED)
 		munmap(owner_region, region_size);
+	if (mmio_mapping != MAP_FAILED)
+		munmap(mmio_mapping, page_size);
 	if (input_queue)
 		munmap(input_queue, input_queue->region_size);
 	if (output_queue)
@@ -2110,12 +2173,13 @@ static int run_user_worker(int argc, char **argv)
 		return 1;
 	}
 	return run_user_worker_image(&handle, &config, reclaim_file,
-				     values[6], values[7], values[8], 0, NULL);
+				     values[6], values[7], values[8], 0, 0,
+				     NULL);
 }
 
 static int run_smp_user_worker(int argc, char **argv)
 {
-		enum { SMP_WORKER_VALUE_COUNT = 23 };
+		enum { SMP_WORKER_VALUE_COUNT = 24 };
 	struct cpu_accel_config config = {};
 	struct cpu_accel_handle handle;
 	struct cpu_accel_user_pipeline_spec pipeline = {};
@@ -2188,6 +2252,10 @@ static int run_smp_user_worker(int argc, char **argv)
 			.present = output_present,
 		};
 	}
+	if (values[23] && values[2] != CPU_ACCEL_WORKLOAD_USER_OSLAT) {
+		fprintf(stderr, "MMIO mapping requires user-oslat\n");
+		return 2;
+	}
 
 	fd = values[0];
 	config.cpu = values[1];
@@ -2221,6 +2289,7 @@ static int run_smp_user_worker(int argc, char **argv)
 	}
 	return run_user_worker_image(&handle, &config, reclaim_file,
 				     values[7], values[8], values[9], values[6],
+				     values[23],
 				     values[2] == CPU_ACCEL_WORKLOAD_USER_PIPELINE ?
 				     &pipeline : NULL);
 }
@@ -2877,7 +2946,10 @@ static int run_smp_user_workload(const struct cpu_accel_config *requested,
 	};
 	struct cpu_accel_device_dma_map dma_map = {};
 	struct cpu_accel_device_dma_map active_dma_map = {};
+	struct cpu_accel_device_mmio_map mmio_map = {};
+	struct cpu_accel_device_mmio_map active_mmio_map = {};
 	struct cpu_accel_device_mapping_ref dma_map_ref = {};
+	struct cpu_accel_device_mapping_ref mmio_map_ref = {};
 	struct cpu_accel_device_status device_status = {};
 	struct cpu_accel_region_create region_create = {};
 	struct cpu_accel_region_ref region_ref = {};
@@ -2892,6 +2964,7 @@ static int run_smp_user_workload(const struct cpu_accel_config *requested,
 		struct cpu_accel_spsc_queue *mapping;
 	} queues[CPU_ACCEL_MAX_SPSC_QUEUES] = {};
 	struct cpu_accel_shared *worker_shared[CPU_ACCEL_MAX_WORKERS] = {};
+	uint64_t mmio_tokens[CPU_ACCEL_MAX_WORKERS] = {};
 	pid_t children[CPU_ACCEL_MAX_WORKERS] = {};
 	const struct timespec poll_delay = { .tv_nsec = 1000000 };
 	struct timespec run_delay;
@@ -2902,6 +2975,8 @@ static int run_smp_user_workload(const struct cpu_accel_config *requested,
 		CPU_ACCEL_WORKLOAD_USER_PIPELINE ? cpu_count - 1 : 0;
 	bool domain_configured = false;
 	bool domain_started = false;
+	bool mock_mmio_device = mock_device &&
+		requested->workload == CPU_ACCEL_WORKLOAD_USER_OSLAT;
 	bool expected_failure = fail_worker != UINT_MAX;
 	int ret = 1;
 
@@ -3026,6 +3101,24 @@ static int run_smp_user_workload(const struct cpu_accel_config *requested,
 			perror("map SMP mock DMA region");
 			goto out_regions;
 		}
+		if (mock_mmio_device) {
+			for (unsigned int index = 0; index < cpu_count;
+			     index++) {
+				mmio_map = (struct cpu_accel_device_mmio_map){
+					.device_epoch = device_attach.device_epoch,
+					.size_bytes = page_size,
+					.bar_index = 0,
+					.worker_index = index,
+				};
+				if (ioctl(handle.fd,
+					  CPU_ACCEL_IOC_DEVICE_MMIO_MAP,
+					  &mmio_map) < 0) {
+					perror("map SMP mock MMIO region");
+					goto out_regions;
+				}
+				mmio_tokens[index] = mmio_map.mmap_token;
+			}
+		}
 		if (mock_device_fail_unmap &&
 		    set_mock_provider_fail_op("unmap_dma")) {
 			perror("set SMP mock DMA unmap failure");
@@ -3077,7 +3170,7 @@ static int run_smp_user_workload(const struct cpu_accel_config *requested,
 	domain_started = true;
 
 	for (unsigned int index = 0; index < cpu_count; index++) {
-		char arguments[23][24];
+		char arguments[24][24];
 		char *const worker_argv[] = {
 			"/proc/self/exe", "--cpu-accel-smp-user-worker",
 			arguments[0], arguments[1], arguments[2], arguments[3],
@@ -3085,7 +3178,8 @@ static int run_smp_user_workload(const struct cpu_accel_config *requested,
 			arguments[8], arguments[9], arguments[10], arguments[11],
 			arguments[12], arguments[13], arguments[14], arguments[15],
 			arguments[16], arguments[17], arguments[18], arguments[19],
-			arguments[20], arguments[21], arguments[22], "-", NULL,
+			arguments[20], arguments[21], arguments[22],
+			arguments[23], "-", NULL,
 		};
 		int fd_flags = fcntl(handle.fd, F_GETFD);
 		bool pipeline = requested->workload ==
@@ -3140,6 +3234,8 @@ static int run_smp_user_workload(const struct cpu_accel_config *requested,
 		snprintf(arguments[22], sizeof(arguments[22]), "%llu",
 			 index + 1 == cpu_count ?
 			 (unsigned long long)join_delay_ms : 0ULL);
+		snprintf(arguments[23], sizeof(arguments[23]), "%llu",
+			 (unsigned long long)mmio_tokens[index]);
 
 		children[index] = fork();
 		if (children[index] < 0) {
@@ -3201,6 +3297,23 @@ static int run_smp_user_workload(const struct cpu_accel_config *requested,
 						 handle.fd, CPU_ACCEL_IOC_DEVICE_DMA_UNMAP,
 						 &dma_map_ref, EBUSY))
 			goto out_stop;
+		if (mmio_tokens[0]) {
+			active_mmio_map = mmio_map;
+			active_mmio_map.mapping_id = 0;
+			active_mmio_map.mmap_token = 0;
+			mmio_map_ref = (struct cpu_accel_device_mapping_ref){
+				.device_epoch = mmio_map.device_epoch,
+				.mapping_id = mmio_map.mapping_id,
+			};
+			if (cpu_accel_expect_ioctl_error("map active SMP mock MMIO",
+							 handle.fd, CPU_ACCEL_IOC_DEVICE_MMIO_MAP,
+							 &active_mmio_map, EBUSY))
+				goto out_stop;
+			if (cpu_accel_expect_ioctl_error("unmap active SMP mock MMIO",
+							 handle.fd, CPU_ACCEL_IOC_DEVICE_MMIO_UNMAP,
+							 &mmio_map_ref, EBUSY))
+				goto out_stop;
+		}
 
 		device_status.device_epoch = dma_map.device_epoch;
 		if (ioctl(handle.fd, CPU_ACCEL_IOC_DEVICE_STATUS,
@@ -3209,11 +3322,17 @@ static int run_smp_user_workload(const struct cpu_accel_config *requested,
 			goto out_stop;
 		}
 		if (device_status.state != CPU_ACCEL_DEVICE_STATE_ACTIVE ||
-		    device_status.dma_mapping_count != 1) {
+		    device_status.dma_mapping_count != 1 ||
+		    device_status.mmio_mapping_count !=
+		    (mock_mmio_device ? cpu_count : 0)) {
 			fprintf(stderr,
-				"SMP mock device DMA state changed while active\n");
+				"SMP mock device mapping state changed while active\n");
 			goto out_stop;
 		}
+		printf("active_mock_device state=%u dma_mapping_count=%u mmio_mapping_count=%u\n",
+		       device_status.state,
+		       device_status.dma_mapping_count,
+		       device_status.mmio_mapping_count);
 	}
 
 	if (expected_failure) {
@@ -3410,6 +3529,18 @@ out_domain:
 				    domain_status.worker_states[index],
 				    domain_status.worker_results[index],
 				    shared, region, requested->work_bytes);
+		if (mock_device &&
+		    requested->workload == CPU_ACCEL_WORKLOAD_USER_OSLAT &&
+		    !expected_failure &&
+		    (region->mmio_test_valid != 1 ||
+		     region->mmio_store_value != 0x1234567890abcdefULL ||
+		     region->mmio_load_value !=
+		     region->mmio_store_value)) {
+			fprintf(stderr,
+				"SMP mock device MMIO access failed for worker %u\n",
+				index);
+			ret = 1;
+		}
 		if (expected_failure) {
 			if (index == fail_worker) {
 				if (domain_status.worker_states[index] !=

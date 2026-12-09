@@ -529,6 +529,13 @@ static void test_device_contract(struct cpu_accel_handle *handle)
 		fprintf(stderr, "invalid mock MMIO mapping count\n");
 		exit(1);
 	}
+	errno = 0;
+	if (mmap(NULL, mmio_map.size_bytes, PROT_READ | PROT_WRITE,
+		 MAP_SHARED, handle->fd, mmio_map.mmap_token) != MAP_FAILED ||
+	    errno != EACCES) {
+		fprintf(stderr, "manager mapped a mock MMIO region\n");
+		exit(1);
+	}
 
 	mapping_ref.device_epoch = attach.device_epoch;
 	mapping_ref.mapping_id = mmio_map.mapping_id;

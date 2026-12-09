@@ -382,9 +382,11 @@ struct cpu_accel_device_mapping {
 	u32 worker_index;
 	bool present;
 	bool live;
+	void *provider_private;
 };
 
 struct cpu_accel_device;
+struct vm_area_struct;
 
 struct cpu_accel_provider_ops {
 	int (*validate_attach)(struct cpu_accel_device *dev,
@@ -402,7 +404,10 @@ struct cpu_accel_provider_ops {
 			const struct cpu_accel_device_mmio_map *map,
 			struct cpu_accel_device_mapping *mapping);
 	int (*unmap_mmio)(struct cpu_accel_device *dev,
-			  const struct cpu_accel_device_mapping *mapping);
+			  struct cpu_accel_device_mapping *mapping);
+	int (*mmap_mmio)(struct cpu_accel_device *dev,
+			 const struct cpu_accel_device_mapping *mapping,
+			 struct vm_area_struct *vma);
 	int (*mask_interrupts)(struct cpu_accel_device *dev);
 	int (*unmask_interrupts)(struct cpu_accel_device *dev);
 	int (*begin_quiesce)(struct cpu_accel_device *dev);
@@ -1030,6 +1035,40 @@ static const struct vm_operations_struct cpu_accel_control_vm_ops = {
 	.may_split = cpu_accel_control_vm_may_split,
 	.mremap = cpu_accel_control_vm_mremap,
 	.mprotect = cpu_accel_control_vm_mprotect,
+};
+
+static int cpu_accel_mmio_vm_may_split(struct vm_area_struct *vma,
+				       unsigned long start)
+{
+	(void)vma;
+	(void)start;
+	return -EINVAL;
+}
+
+static int cpu_accel_mmio_vm_mremap(struct vm_area_struct *vma)
+{
+	(void)vma;
+	return -EINVAL;
+}
+
+static int cpu_accel_mmio_vm_mprotect(struct vm_area_struct *vma,
+				      unsigned long start,
+				      unsigned long end,
+				      vm_flags_t newflags)
+{
+	vm_flags_t permission_mask = VM_READ | VM_WRITE | VM_EXEC | VM_SHARED;
+
+	(void)start;
+	(void)end;
+	if ((newflags & permission_mask) != (vma->vm_flags & permission_mask))
+		return -EINVAL;
+	return 0;
+}
+
+static const struct vm_operations_struct cpu_accel_mmio_vm_ops = {
+	.may_split = cpu_accel_mmio_vm_may_split,
+	.mremap = cpu_accel_mmio_vm_mremap,
+	.mprotect = cpu_accel_mmio_vm_mprotect,
 };
 
 static int cpu_accel_region_recover(struct cpu_accel_worker *worker)
@@ -1715,6 +1754,7 @@ static int cpu_accel_mock_map_mmio(struct cpu_accel_device *dev,
 				   const struct cpu_accel_device_mmio_map *map,
 				   struct cpu_accel_device_mapping *mapping)
 {
+	void *page;
 	int ret = cpu_accel_mock_fault("map_mmio");
 
 	(void)dev;
@@ -1723,19 +1763,70 @@ static int cpu_accel_mock_map_mmio(struct cpu_accel_device *dev,
 	if (map->size_bytes != CPU_ACCEL_DEVICE_MOCK_MMIO_SIZE ||
 	    map->bar_index || map->worker_index >= CPU_ACCEL_MAX_WORKERS)
 		return -EINVAL;
+	page = (void *)__get_free_page(GFP_KERNEL | __GFP_ZERO);
+	if (!page)
+		return -ENOMEM;
+	mapping->provider_private = page;
 	mapping->mmap_token = CPU_ACCEL_DEVICE_MOCK_MMIO_TOKEN_BASE |
-			      mapping->mapping_id;
+			      ((u64)mapping->mapping_id << PAGE_SHIFT);
 	return 0;
 }
 
 static int cpu_accel_mock_unmap_mmio(struct cpu_accel_device *dev,
-				     const struct cpu_accel_device_mapping *mapping)
+				     struct cpu_accel_device_mapping *mapping)
 {
 	int ret = cpu_accel_mock_fault("unmap_mmio");
 
 	(void)dev;
 	if (ret)
 		return ret;
+	if (mapping->provider_private) {
+		__free_page(virt_to_page(mapping->provider_private));
+		mapping->provider_private = NULL;
+	}
+	return 0;
+}
+
+static int cpu_accel_mock_mmap_mmio(struct cpu_accel_device *dev,
+				    const struct cpu_accel_device_mapping *mapping,
+				    struct vm_area_struct *vma)
+{
+	struct page *page;
+	int ret;
+
+	(void)dev;
+	if (!mapping->provider_private)
+		return -EINVAL;
+
+	vma->vm_page_prot = pgprot_noncached(vma->vm_page_prot);
+	vm_flags_set(vma, VM_IO | VM_DONTCOPY |
+				  VM_DONTEXPAND | VM_DONTDUMP);
+	vm_flags_clear(vma, VM_MAYEXEC);
+	page = virt_to_page(mapping->provider_private);
+	ret = vm_insert_page(vma, vma->vm_start, page);
+	if (ret)
+		return ret;
+	vma->vm_private_data = (void *)mapping;
+	vma->vm_ops = &cpu_accel_mmio_vm_ops;
+	return 0;
+}
+
+static int cpu_accel_mock_release(struct cpu_accel_device *dev)
+{
+	int ret = cpu_accel_mock_fault("release");
+	unsigned int index;
+
+	if (ret)
+		return ret;
+	for (index = 0; index < ARRAY_SIZE(dev->device.mappings); index++) {
+		struct cpu_accel_device_mapping *mapping =
+			&dev->device.mappings[index];
+
+		if (mapping->provider_private) {
+			__free_page(virt_to_page(mapping->provider_private));
+			mapping->provider_private = NULL;
+		}
+	}
 	return 0;
 }
 
@@ -1769,12 +1860,6 @@ static int cpu_accel_mock_reset(struct cpu_accel_device *dev)
 	return cpu_accel_mock_fault("reset");
 }
 
-static int cpu_accel_mock_release(struct cpu_accel_device *dev)
-{
-	(void)dev;
-	return cpu_accel_mock_fault("release");
-}
-
 static const struct cpu_accel_provider_ops cpu_accel_mock_provider_ops = {
 	.validate_attach = cpu_accel_mock_validate_attach,
 	.fill_capabilities = cpu_accel_mock_fill_capabilities,
@@ -1783,6 +1868,7 @@ static const struct cpu_accel_provider_ops cpu_accel_mock_provider_ops = {
 	.unmap_dma = cpu_accel_mock_unmap_dma,
 	.map_mmio = cpu_accel_mock_map_mmio,
 	.unmap_mmio = cpu_accel_mock_unmap_mmio,
+	.mmap_mmio = cpu_accel_mock_mmap_mmio,
 	.mask_interrupts = cpu_accel_mock_mask_interrupts,
 	.unmask_interrupts = cpu_accel_mock_unmask_interrupts,
 	.begin_quiesce = cpu_accel_mock_begin_quiesce,
@@ -2054,7 +2140,7 @@ static int cpu_accel_vfio_map_mmio(struct cpu_accel_device *dev,
 }
 
 static int cpu_accel_vfio_unmap_mmio(struct cpu_accel_device *dev,
-				     const struct cpu_accel_device_mapping *mapping)
+				     struct cpu_accel_device_mapping *mapping)
 {
 	(void)dev;
 	(void)mapping;
@@ -2957,6 +3043,29 @@ static bool cpu_accel_region_vma_matches(struct vm_area_struct *vma,
 	return cpu_accel_region_vma_permissions_match(vma, region, manager);
 }
 
+static bool cpu_accel_mmio_vma_matches(struct vm_area_struct *vma,
+				       struct cpu_accel_device *dev,
+				       const struct cpu_accel_worker *worker)
+{
+	const struct cpu_accel_device_mapping *mapping = vma->vm_private_data;
+	vm_flags_t permission_mask =
+		VM_READ | VM_WRITE | VM_EXEC | VM_SHARED;
+
+	if (vma->vm_ops != &cpu_accel_mmio_vm_ops ||
+	    !vma->vm_file || vma->vm_file->private_data != dev || !mapping ||
+	    !mapping->live ||
+	    mapping->mapping_type != CPU_ACCEL_DEVICE_MAPPING_MMIO ||
+	    mapping->mapping_state != CPU_ACCEL_DEVICE_MAPPING_MAPPED ||
+	    mapping->worker_index != worker->index ||
+	    mapping->size_bytes != vma->vm_end - vma->vm_start ||
+	    mapping->mmap_token != ((u64)vma->vm_pgoff << PAGE_SHIFT))
+		return false;
+
+	return (vma->vm_flags & permission_mask) ==
+		(VM_READ | VM_WRITE | VM_SHARED) &&
+		!(vma->vm_flags & VM_MAYEXEC);
+}
+
 static int cpu_accel_validate_control_and_regions(struct cpu_accel_device *dev,
 						  struct mm_struct *mm,
 						  const struct cpu_accel_worker *worker)
@@ -2974,6 +3083,7 @@ static int cpu_accel_validate_control_and_regions(struct cpu_accel_device *dev,
 	struct vm_area_struct *vma;
 	bool control_found = false;
 	bool worker_control_found = false;
+	bool mmio_found = false;
 	unsigned int index;
 
 	VMA_ITERATOR(vmi, mm, 0);
@@ -3004,6 +3114,12 @@ static int cpu_accel_validate_control_and_regions(struct cpu_accel_device *dev,
 			if (!worker_mapping || worker_control_found)
 				return -EACCES;
 			worker_control_found = true;
+			continue;
+		}
+		if (cpu_accel_mmio_vma_matches(vma, dev, worker)) {
+			if (mmio_found)
+				return -EACCES;
+			mmio_found = true;
 			continue;
 		}
 		if (vma->vm_ops != &cpu_accel_region_vm_ops ||
@@ -3103,6 +3219,8 @@ static int cpu_accel_validate_user_vma_set(struct cpu_accel_device *dev,
 		    vma->vm_ops == &cpu_accel_region_vm_ops) {
 			continue;
 		}
+		if (cpu_accel_mmio_vma_matches(vma, dev, worker))
+			continue;
 		if (rseq_start && vma->vm_start == rseq_start &&
 		    vma->vm_end == rseq_end &&
 		    cpu_accel_vma_has_permissions(vma, VM_READ | VM_WRITE,
@@ -4066,6 +4184,45 @@ static int cpu_accel_mmap(struct file *file, struct vm_area_struct *vma)
 		vma->vm_ops = &cpu_accel_control_vm_ops;
 		mutex_unlock(&dev->region_lock);
 		return 0;
+	}
+
+	if (dev->selected_abi >= CPU_ACCEL_ABI_DOMAIN_VERSION &&
+	    ((u64)vma->vm_pgoff << PAGE_SHIFT) &
+	    CPU_ACCEL_DEVICE_MOCK_MMIO_TOKEN_BASE) {
+		u64 token = (u64)vma->vm_pgoff << PAGE_SHIFT;
+		struct cpu_accel_device_mapping *mapping = NULL;
+
+		mutex_unlock(&dev->region_lock);
+		if (manager || (vma->vm_flags & VM_EXEC) ||
+		    (vma->vm_flags & (VM_READ | VM_WRITE | VM_SHARED)) !=
+		    (VM_READ | VM_WRITE | VM_SHARED))
+			return -EACCES;
+		mutex_lock(&dev->lock);
+		for (index = 0; index < ARRAY_SIZE(dev->device.mappings);
+		     index++) {
+			struct cpu_accel_device_mapping *candidate =
+				&dev->device.mappings[index];
+
+			if (candidate->live &&
+			    candidate->mapping_type ==
+			    CPU_ACCEL_DEVICE_MAPPING_MMIO &&
+			    candidate->mmap_token == token) {
+				mapping = candidate;
+				break;
+			}
+		}
+		if (!mapping || mapping->size_bytes != size ||
+		    mapping->mapping_state !=
+		    CPU_ACCEL_DEVICE_MAPPING_MAPPED ||
+		    mapping->worker_index >= dev->domain_config.cpu_count ||
+		    READ_ONCE(dev->shared->state) != CPU_ACCEL_STATE_READY ||
+		    !dev->device.ops->mmap_mmio) {
+			mutex_unlock(&dev->lock);
+			return -ENOENT;
+		}
+		ret = dev->device.ops->mmap_mmio(dev, mapping, vma);
+		mutex_unlock(&dev->lock);
+		return ret;
 	}
 
 	if (vma->vm_flags & VM_EXEC)

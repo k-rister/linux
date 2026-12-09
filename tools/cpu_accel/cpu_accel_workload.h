@@ -7,7 +7,7 @@
 #include <stdint.h>
 
 #define CPU_ACCEL_WORKLOAD_MAGIC	0x43505541UL
-#define CPU_ACCEL_WORKLOAD_ABI_VERSION	2U
+#define CPU_ACCEL_WORKLOAD_ABI_VERSION	3U
 #define CPU_ACCEL_WORKLOAD_ROLE_TELEMETRY	1U
 #define CPU_ACCEL_WORKLOAD_ROLE_BUFFER	2U
 #define CPU_ACCEL_WORKLOAD_MAX_SAMPLES	2048U
@@ -41,6 +41,9 @@ struct cpu_accel_workload_region {
 	uint64_t sum_lateness_ns;
 	uint64_t work_iterations;
 	uint64_t work_bytes;
+	uint64_t mmio_store_value;
+	uint64_t mmio_load_value;
+	uint64_t mmio_test_valid;
 	uint64_t command_sequence;
 	uint64_t result_sequence;
 	uint64_t result_consumed;

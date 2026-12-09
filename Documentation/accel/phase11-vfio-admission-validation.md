@@ -3,9 +3,11 @@
 ## Scope
 
 This record documents the first successful physical VFIO/IOMMUFD admission
-test for the ABI 26 cpu-accel provider. It covers the AMD
-Starship/Matisse dummy function, VFIO device-cdev acquisition, IOMMUFD
-binding, provider attachment, zero-capability reporting, and detachment.
+test for the ABI 26 cpu-accel provider and the follow-on negative-state
+validation. It covers the AMD Starship/Matisse dummy function, VFIO
+device-cdev acquisition, IOMMUFD binding, provider attachment,
+zero-capability reporting, detachment, descriptor and context rejection, and
+duplicate-attachment rejection.
 
 This is not a claim that Phase 11 is complete. The full matrix in
 `phase11-vfio-iommufd-adapter-design.md` still requires descriptor identity,
@@ -16,7 +18,7 @@ quiesce/reset faults, and an active dataplane.
 
 - Host: Simon (`192.168.12.219`)
 - Branch: `codex/accelerator-v7.3-rebase`
-- Source commit: `0396c6b8ef11` plus the uncommitted reset quirk
+- Source base: `9df7fe1cbee3` plus the harness expansion in this record
 - Kernel release: `7.3.0-accel-phase11-vfio-3`
 - BLS entry: `accel-phase11-vfio-3`
 - Target: `0000:2e:00.0`, AMD `1022:148a`, IOMMU group 30
@@ -27,7 +29,7 @@ quiesce/reset faults, and an active dataplane.
 | Kernel image | `c44fecc72efeb381de9847ef31c58fef4024fd2837408640a12a62993ab1a143` |
 | Initramfs | `0000eb3874bbf7da499acc182e0f3ff375a738b6595411a71f1e2ad51b3997a4` |
 | Kernel config | `c0d23c40c3add2a26af57ae5d6c1255cd6e9bf7f4ea35035069f2d0875543dd4` |
-| `test-vfio-admission` | `fd79c26e25853bcecc1a8a5f7aa661fa327cb93cf0232c81c3fc07864129032a` |
+| `test-vfio-admission` | `11a27d7690713c55c5e1d56c7056308aec6e6147bb4bf0f29cf878bdec61af26` |
 | `cpu_accel.ko` | `77a8a65a1a0a67fc828a7389f9553489a10fb368188a047d1f81245b21500934` |
 
 The initramfs is a host-only XZ image with non-root-boot dracut modules
@@ -67,6 +69,40 @@ evidence is retained at:
   (`aa3e81532c07243342780a0d6b2b62c77fe51cf8c92a06fafe303c166f8ee01e`)
 - `/root/accel-phase11-vfio-r3-7.3.0-accel-phase11-vfio-3/environment-r3.log`
   (`c69c8bd3493fc6a875a0683d5d7acab579783e84eedbca1112a968c36a27f9ca`)
+
+## Negative-state result
+
+The expanded harness ran with:
+
+```sh
+CPU_ACCEL_VFIO_CDEV=/dev/vfio/devices/vfio0 \
+CPU_ACCEL_IOMMUFD_DEVICE=/dev/iommu \
+CPU_ACCEL_VFIO_GROUP=/dev/vfio/30 \
+./test-vfio-admission
+```
+
+VFIO makes a legacy group fd and a device cdev mutually exclusive within the
+same IOMMU group. The harness therefore tests a genuine group descriptor
+before opening the device cdev, then closes the group and acquires the cdev
+for the remaining tests.
+
+| Negative gate | Result |
+|---|---|
+| VFIO group descriptor rejected with `EBADFD` | Pass |
+| Non-VFIO descriptor rejected with `EBADFD` | Pass |
+| Stale descriptor rejected with `EBADF` | Pass |
+| Mismatched IOMMUFD context rejected with `EXDEV` | Pass |
+| Duplicate VFIO attachment rejected with `EBUSY` | Pass |
+| Failed attachment attempts left the manager unattached | Pass |
+| Duplicate-attachment failure preserved admission capabilities | Pass |
+| Harness output `ADMISSION_NEGATIVE=PASS` | Pass |
+
+The optional wrong-cdev path was not exercised because no second isolated
+VFIO device was selected. That matrix row remains open. Canonical remote
+evidence is retained at:
+
+- `/root/accel-phase11-vfio-r3-7.3.0-accel-phase11-vfio-3/results-negative-r3.log`
+  (`db560f8c8f9df478846ef9d511ca17e955d76ee1991fd257e2f78663d2aafe2b`)
 
 ## Local validation
 

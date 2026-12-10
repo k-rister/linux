@@ -508,6 +508,89 @@ static void test_device_domain_lifecycle(unsigned int cpu)
 	cpu_accel_close(&handle);
 }
 
+static void test_device_mmio_unmap_failure(unsigned int cpu)
+{
+	struct cpu_accel_domain_config config = {
+		.cpu_count = 1,
+		.flags = CPU_ACCEL_FLAG_IRQS_OFF,
+		.workload = CPU_ACCEL_WORKLOAD_TIMESTAMP,
+		.duration_ns = 500000000,
+		.period_ns = 1000000,
+		.cpus = { cpu },
+	};
+	struct cpu_accel_device_attach attach = {
+		.iommufd = -1,
+		.device_fd = -1,
+		.provider = CPU_ACCEL_DEVICE_PROVIDER_MOCK,
+	};
+	struct cpu_accel_device_mmio_map mmio_map = {};
+	struct cpu_accel_device_mapping_info mapping_info = {};
+	struct cpu_accel_device_status status = {};
+	struct cpu_accel_domain_status domain_status = {};
+	struct cpu_accel_handle handle;
+
+	if (cpu_accel_open(&handle) < 0)
+		fail("open device MMIO unmap failure test");
+	if (cpu_accel_domain_config(&handle, &config) < 0)
+		fail("configure device MMIO unmap failure test");
+	if (ioctl(handle.fd, CPU_ACCEL_IOC_DEVICE_ATTACH, &attach) < 0)
+		fail("attach device MMIO unmap failure test device");
+
+	mmio_map.device_epoch = attach.device_epoch;
+	mmio_map.size_bytes = 4096;
+	mmio_map.bar_index = 0;
+	mmio_map.worker_index = 0;
+	if (ioctl(handle.fd, CPU_ACCEL_IOC_DEVICE_MMIO_MAP, &mmio_map) < 0)
+		fail("map device MMIO unmap failure test region");
+	if (cpu_accel_domain_start(&handle) < 0)
+		fail("start device MMIO unmap failure test");
+
+	set_mock_provider_fail_op("unmap_mmio");
+	wait_for_domain_terminal(&handle, &domain_status);
+	set_mock_provider_fail_op(NULL);
+	if (domain_status.state != CPU_ACCEL_STATE_ERROR ||
+	    domain_status.result != -EIO) {
+		fprintf(stderr, "MMIO unmap failure left domain state %u result %d\n",
+			domain_status.state, domain_status.result);
+		exit(1);
+	}
+
+	status.device_epoch = attach.device_epoch;
+	if (ioctl(handle.fd, CPU_ACCEL_IOC_DEVICE_STATUS, &status) < 0)
+		fail("get device MMIO unmap failure status");
+	if (status.state != CPU_ACCEL_DEVICE_STATE_FAILED ||
+	    status.result != -EIO || status.dma_mapping_count ||
+	    status.mmio_mapping_count != 1) {
+		fprintf(stderr,
+			"MMIO unmap failure left device state %u result %d mappings %u/%u\n",
+			status.state, status.result, status.dma_mapping_count,
+			status.mmio_mapping_count);
+		exit(1);
+	}
+
+	mapping_info.device_epoch = attach.device_epoch;
+	mapping_info.mapping_id = mmio_map.mapping_id;
+	if (ioctl(handle.fd, CPU_ACCEL_IOC_DEVICE_MAPPING_INFO, &mapping_info) < 0)
+		fail("get failed MMIO mapping info");
+	if (mapping_info.mapping_type != CPU_ACCEL_DEVICE_MAPPING_MMIO ||
+	    mapping_info.mapping_state != CPU_ACCEL_DEVICE_MAPPING_FAILED ||
+	    mapping_info.size_bytes != 4096 || mapping_info.bar_index ||
+	    mapping_info.worker_index) {
+		fprintf(stderr,
+			"MMIO unmap failure left mapping type %u state %u size %llu bar %u worker %u\n",
+			mapping_info.mapping_type, mapping_info.mapping_state,
+			(unsigned long long)mapping_info.size_bytes,
+			mapping_info.bar_index, mapping_info.worker_index);
+		exit(1);
+	}
+
+	if (cpu_accel_exit(&handle) < 0)
+		fail("exit device MMIO unmap failure test");
+	if (cpu_accel_reset(&handle) < 0)
+		fail("reset device MMIO unmap failure test");
+	cpu_accel_close(&handle);
+}
+
 static void test_device_activation_failure(unsigned int cpu)
 {
 	struct cpu_accel_domain_config config = {
@@ -936,6 +1019,7 @@ int main(int argc, char **argv)
 	test_device_reset();
 	test_device_manager_death();
 	test_device_domain_lifecycle(cpu);
+	test_device_mmio_unmap_failure(cpu);
 	test_device_activation_failure(cpu);
 	test_device_terminal_failure(cpu, "begin_quiesce");
 	test_device_terminal_failure(cpu, "end_quiesce");

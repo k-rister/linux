@@ -157,6 +157,7 @@ verifies `FAILED`, result `-EIO`, and one remaining live mapping.
 The helper dispatches MMIO mappings to `unmap_mmio`. At this follow-up's
 revision, the mock provider still rejected MMIO admission, deferring lifecycle
 `unmap_mmio` fault coverage until a test provider could create an MMIO mapping.
+The later MMIO unmap-failure follow-up closes that gap.
 
 | Mapping artifact | SHA-256 |
 |---|---|
@@ -325,6 +326,39 @@ expected user fault. Evidence is retained in
 This closes contained access testing for synthetic provider-backed pages only;
 it does not claim physical BAR access, real physical DMA, or an active real
 dataplane.
+
+## MMIO unmap-failure follow-up
+
+The lifecycle test now maps one MMIO region before domain start, waits for the
+domain to become active, and injects an `unmap_mmio` provider failure before
+normal domain completion. It requires the domain to finish as `ERROR/-EIO`,
+the device to become `FAILED/-EIO` with one live MMIO mapping, and mapping
+info to report the MMIO mapping as `FAILED` while preserving its size, BAR,
+and worker. The domain then exits and resets successfully. This closes the
+lifecycle `unmap_mmio` fault case that was deferred when the mock provider
+could not yet admit an MMIO mapping.
+
+| MMIO unmap-failure artifact | SHA-256 |
+|---|---|
+| `cpu_accel.ko` | `f4c4ad8890aa44c405e18798ddb49a02a31cb64919111e476e7c8e4da1b39e39` |
+| `test-uapi-lifecycle` | `6e838e5d030907a6e3e7381a808491f98f285a130a79b9e132746a84dfea7838` |
+| `test-uapi-contract` | `52291e583bfef2b7656b91f6f882c69871f1ee0ede0f8083d781b474e4b031c3` |
+| `results-mmio-unmap-abi-r1.log` | `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855` |
+| `results-mmio-unmap-lifecycle-r1.log` | `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855` |
+
+| MMIO unmap-failure gate | Result |
+|---|---|
+| Focused lifecycle, contract, and workload tool builds | Pass |
+| `git diff --check` and strict checkpatch | Pass, 0 errors, 0 warnings, 0 checks |
+| Post-update `SPHINXDIRS=accel htmldocs` | Pass |
+| ABI 26 contract and lifecycle matrix | Pass, `ABI_STATUS=0`, `LIFECYCLE_STATUS=0` |
+| Lifecycle MMIO unmap failure | Pass at `2026-12-10T18:01:25Z` |
+| Module, failure parameter, and dmesg residue | Pass with refcount 0, empty `mock_provider_fail_op`, and `cpu_accel` dmesg count 8 before and after |
+
+Evidence is retained in
+`/root/accel-phase11-vfio-r3-7.3.0-accel-phase11-vfio-3/mmio-unmap-r1/`.
+This validates mock-provider lifecycle failure handling only; it does not
+claim physical BAR access, real physical DMA, or an active real dataplane.
 
 ## Evidence
 

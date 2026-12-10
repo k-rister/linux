@@ -82,6 +82,24 @@ static void set_mock_provider_fail_op(const char *operation)
 	}
 }
 
+static void set_mock_provider_route_irq_cpu(int cpu)
+{
+	const char *path =
+		"/sys/module/cpu_accel/parameters/mock_provider_route_irq_cpu";
+	FILE *parameter = fopen(path, "w");
+	int write_result;
+	int close_result;
+
+	if (!parameter)
+		fail("set mock provider synthetic IRQ CPU");
+	write_result = fprintf(parameter, "%d\n", cpu);
+	close_result = fclose(parameter);
+	if (write_result < 0 || close_result) {
+		errno = errno ? errno : EIO;
+		fail("set mock provider synthetic IRQ CPU");
+	}
+}
+
 static unsigned int test_target_cpu(void)
 {
 	cpu_set_t allowed;
@@ -636,6 +654,69 @@ static void test_device_activation_failure(unsigned int cpu)
 	cpu_accel_close(&handle);
 }
 
+static void test_device_interrupt_route_failure(unsigned int cpu)
+{
+	struct cpu_accel_domain_config config = {
+		.cpu_count = 1,
+		.flags = CPU_ACCEL_FLAG_IRQS_OFF,
+		.workload = CPU_ACCEL_WORKLOAD_TIMESTAMP,
+		.duration_ns = 100000000,
+		.period_ns = 1000000,
+		.cpus = { cpu },
+	};
+	struct cpu_accel_device_attach attach = {
+		.iommufd = -1,
+		.device_fd = -1,
+		.provider = CPU_ACCEL_DEVICE_PROVIDER_MOCK,
+	};
+	struct cpu_accel_device_status status = {};
+	struct cpu_accel_domain_status domain_status = {};
+	struct cpu_accel_handle handle;
+
+	if (cpu_accel_open(&handle) < 0)
+		fail("open device interrupt-route failure test");
+	if (cpu_accel_domain_config(&handle, &config) < 0)
+		fail("configure device interrupt-route failure test");
+	if (ioctl(handle.fd, CPU_ACCEL_IOC_DEVICE_ATTACH, &attach) < 0)
+		fail("attach device interrupt-route failure test device");
+	set_mock_provider_route_irq_cpu(cpu);
+	errno = 0;
+	if (cpu_accel_domain_start(&handle) == 0 || errno != EPERM) {
+		errno = errno ? errno : EINVAL;
+		fail("start device interrupt-route failure test");
+	}
+	set_mock_provider_route_irq_cpu(-1);
+
+	status.device_epoch = attach.device_epoch;
+	if (ioctl(handle.fd, CPU_ACCEL_IOC_DEVICE_STATUS, &status) < 0)
+		fail("get device interrupt-route failure status");
+	if (status.state != CPU_ACCEL_DEVICE_STATE_FAILED ||
+	    status.result != -EPERM) {
+		fprintf(stderr,
+			"device interrupt-route failure left state %u result %d\n",
+			status.state, status.result);
+		exit(1);
+	}
+	if (cpu_accel_domain_status(&handle, &domain_status) < 0)
+		fail("get device interrupt-route domain status");
+	if (domain_status.state != CPU_ACCEL_STATE_IDLE ||
+	    domain_status.worker_count != 1 || domain_status.joined_workers ||
+	    domain_status.active_workers || domain_status.terminal_workers ||
+	    domain_status.result || handle.shared->mode != CPU_ACCEL_MODE_LINUX) {
+		fprintf(stderr,
+			"device interrupt-route failure left domain state %u workers %u/%u/%u\n",
+			domain_status.state, domain_status.worker_count,
+			domain_status.joined_workers,
+			domain_status.terminal_workers);
+		exit(1);
+	}
+	if (cpu_accel_exit(&handle) < 0)
+		fail("exit device interrupt-route failure test");
+	if (cpu_accel_reset(&handle) < 0)
+		fail("reset device interrupt-route failure test");
+	cpu_accel_close(&handle);
+}
+
 static void test_device_terminal_failure(unsigned int cpu,
 					 const char *operation)
 {
@@ -1020,6 +1101,7 @@ int main(int argc, char **argv)
 	test_device_manager_death();
 	test_device_domain_lifecycle(cpu);
 	test_device_mmio_unmap_failure(cpu);
+	test_device_interrupt_route_failure(cpu);
 	test_device_activation_failure(cpu);
 	test_device_terminal_failure(cpu, "begin_quiesce");
 	test_device_terminal_failure(cpu, "end_quiesce");

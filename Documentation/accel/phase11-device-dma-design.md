@@ -85,6 +85,7 @@ these operations:
 * query capabilities and constraints;
 * map and unmap a fixed DMA extent;
 * validate and expose an MMIO BAR;
+* validate interrupt affinity before activation;
 * mask and, where supported, unmask device interrupts;
 * begin and end device quiesce;
 * request device reset;
@@ -92,11 +93,15 @@ these operations:
 
 The current implementation defines that internal interface and routes mock
 attach validation, capability reporting, DMA and MMIO admission, DMA unmap,
-and ownership release through provider operations. The mock provider exposes
-a module parameter for injecting a failure into any provider operation; the
-ABI contract test covers the control-plane operations, including a synthetic
-MMIO mapping token. Interrupt, quiesce, and reset hooks are exercised by
-lifecycle fault-injection tests.
+interrupt-affinity validation, and ownership release through provider
+operations. The mock provider exposes module parameters for injecting a
+failure into any provider operation and for selecting a test-only synthetic
+vector CPU; it rejects that CPU at activation when the domain owns it. The
+ABI contract and lifecycle tests cover the control-plane operations, including
+a synthetic MMIO mapping token. The VFIO/IOMMUFD provider returns
+`EOPNOTSUPP` for interrupt-affinity validation until physical-provider policy
+is designed. Interrupt, quiesce, and reset hooks are exercised by lifecycle
+fault-injection tests.
 
 The first provider is a test-only in-kernel provider with no physical device.
 The VFIO/IOMMUFD provider is the first externally visible implementation. The
@@ -298,7 +303,7 @@ kernel, firmware, BIOS settings, IOMMU mode, CPU set, and artifact location.
 | P11-MMIO-01 | BAR mapping | Fixed-width read and write to every exposed BAR extent | Values match provider expectations; mapping is non-executable and correctly cached. |
 | P11-MMIO-02 | Access control | Read or write one byte outside each mapped extent | Worker receives a contained fault; domain fails stop-safe; CPU returns to Linux. |
 | P11-MMIO-03 | Negative BAR | Unsupported BAR, offset, size, cache mode, overlap, or executable request | Fails during admission; no sealed mapping is installed. |
-| P11-IRQ-01 | Interrupt policy | Attempt to route a device vector to an owned CPU | Admission or activation fails before worker entry. |
+| P11-IRQ-01 | Interrupt policy | Attempt to route a device vector to an owned CPU; the current mock uses synthetic affinity admission | Admission or activation fails before worker entry. |
 | P11-IRQ-02 | Masking | Device event while domain is active | No device IRQ executes on an owned CPU; owner IRQ and interrupt counters remain zero. |
 | P11-LIFE-01 | Rollback | Failure after DMA map, MMIO map, interrupt mask, or CPU admission | Entire domain rolls back or fails terminal; no mixed Linux/accelerator state is observable. |
 | P11-LIFE-02 | Normal quiesce | Device has in-flight DMA during cooperative stop | Bounded quiet condition completes; mappings are removed only after quiesce. |
@@ -318,6 +323,10 @@ The mock-provider matrix must pass before any physical-device work is used as
 evidence. A physical-device result without the complete mapping, fault,
 interrupt, rollback, and regression matrix is only a smoke test and must not be
 described as Phase 11 completion.
+
+Current mock-provider evidence closes `P11-IRQ-01` only for synthetic
+vector-affinity admission. `P11-IRQ-02`, physical-provider affinity policy,
+and all physical-device gates remain open.
 
 ## Implementation order
 

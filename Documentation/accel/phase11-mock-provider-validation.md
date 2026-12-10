@@ -407,6 +407,52 @@ then both workers completed with result zero. `P11-MMIO-03` is closed for the
 mock-provider ABI boundary. This does not claim physical BAR access, real
 physical DMA, or an active real dataplane.
 
+## IRQ policy follow-up
+
+Device activation now asks the provider to validate interrupt affinity before
+masking interrupts. The mock provider exposes the test-only
+`mock_provider_route_irq_cpu` parameter: `-1` permits activation, an invalid
+CPU number fails with `EINVAL`, and any configured owned CPU fails with
+`EPERM`. The VFIO/IOMMUFD provider returns `EOPNOTSUPP` because its physical
+affinity policy is not implemented. This is a synthetic vector-affinity
+admission check; it does not install a real vector, deliver an interrupt, or
+close the active-event gate in `P11-IRQ-02`.
+
+The lifecycle test configures a one-CPU mock-device domain, routes the
+synthetic vector to that CPU, and requires `cpu_accel_domain_start()` to fail
+with `EPERM`. The device must report `FAILED/-EPERM` while the domain remains
+IDLE with one configured worker, zero joined, active, and terminal workers,
+zero result, and Linux mode. Shared-state reset now also clears the domain
+result so a previous terminal failure cannot leak into a later I/O domain
+status query. The route parameter is restored to `-1` before the domain exits
+and resets successfully.
+
+| IRQ policy artifact | SHA-256 |
+|---|---|
+| `cpu_accel.ko` | `8450545e603d13ef37b7733df1f9bb0b37297ad31504389ad05a8fff91277a1e` |
+| `test-uapi-contract` | `b391e1e9a10d4357fc7b6c1d1f165aa6b8c52282183b36799e9b6eeef99cfb93` |
+| `test-uapi-lifecycle` | `26f97133f794516d2fb3e1f303dbcb90601e52ce7f574588819af90045b00789` |
+| `cpu-accel-testctl` | `60b58a156df86e95e8abad1748def5f4f666c282668ae12de4ffbb903b33ccc6` |
+
+| IRQ policy gate | Result |
+|---|---|
+| Focused userspace tool builds | Pass |
+| Simon-config `cpu_accel.ko` build and insertion | Pass |
+| `git diff --check` and strict checkpatch | Pass, 0 errors, 0 warnings, 0 checks |
+| Post-update `SPHINXDIRS=accel htmldocs` | Pass |
+| ABI contract | Pass, `ABI_STATUS=0` at `2026-12-10T22:35:11Z` |
+| Lifecycle IRQ-affinity rejection | Pass, `LIFECYCLE_STATUS=0` at `2026-12-10T22:35:11Z` |
+| Two-worker mock-device MMIO regression | Pass, `TEST_STATUS=0` at `2026-12-10T22:35:13Z` |
+| Device mapping cleanup | Pass with one DMA and two MMIO mappings while active, then attached state, zero DMA/MMIO mappings, and zero result |
+| Module and parameter residue | Pass with refcount 0, empty `mock_provider_fail_op`, and route CPU `-1` at `2026-12-10T22:43:18Z` |
+| Dmesg residue | Pass with `cpu_accel` count 9 at `2026-12-10T22:29:52Z` and `2026-12-10T22:43:18Z` |
+
+Remote evidence is retained in
+`/root/accel-phase11-vfio-r3-7.3.0-accel-phase11-vfio-3/irq-policy-r1/`.
+`P11-IRQ-01` is closed for the mock-provider admission boundary. This result
+does not claim real physical IRQ routing, physical BAR access, real physical
+DMA, or an active real dataplane.
+
 ## Evidence
 
 Canonical remote evidence is retained under `/root/accel-phase11`:

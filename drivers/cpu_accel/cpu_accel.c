@@ -408,6 +408,7 @@ struct cpu_accel_provider_ops {
 	int (*mmap_mmio)(struct cpu_accel_device *dev,
 			 const struct cpu_accel_device_mapping *mapping,
 			 struct vm_area_struct *vma);
+	int (*validate_interrupt_affinity)(struct cpu_accel_device *dev);
 	int (*mask_interrupts)(struct cpu_accel_device *dev);
 	int (*unmask_interrupts)(struct cpu_accel_device *dev);
 	int (*begin_quiesce)(struct cpu_accel_device *dev);
@@ -553,6 +554,7 @@ static u64 cpu_accel_max_total_region_bytes = 1ULL << 32;
 static unsigned int cpu_accel_max_region_count = CPU_ACCEL_MAX_REGIONS;
 static unsigned int cpu_accel_domain_activation_fail_worker = UINT_MAX;
 static char *cpu_accel_mock_provider_fail_op;
+static int cpu_accel_mock_provider_route_irq_cpu = -1;
 
 module_param_named(max_region_bytes, cpu_accel_max_region_bytes, ullong, 0644);
 MODULE_PARM_DESC(max_region_bytes, "Maximum bytes per cpu-accel region");
@@ -570,6 +572,10 @@ module_param_named(mock_provider_fail_op, cpu_accel_mock_provider_fail_op,
 		   charp, 0644);
 MODULE_PARM_DESC(mock_provider_fail_op,
 		 "mock provider operation to fail for fault-injection testing");
+module_param_named(mock_provider_route_irq_cpu,
+		   cpu_accel_mock_provider_route_irq_cpu, int, 0644);
+MODULE_PARM_DESC(mock_provider_route_irq_cpu,
+		 "test-only synthetic vector CPU");
 
 static void cpu_accel_worker_state_write(struct cpu_accel_worker *worker,
 					 u32 state);
@@ -1518,6 +1524,11 @@ static int cpu_accel_device_activate(struct cpu_accel_device *dev)
 	    dev->device.state != CPU_ACCEL_DEVICE_STATE_PREPARED)
 		return -EINVAL;
 
+	if (dev->device.ops && dev->device.ops->validate_interrupt_affinity) {
+		ret = dev->device.ops->validate_interrupt_affinity(dev);
+		if (ret)
+			goto fail;
+	}
 	if (dev->device.ops && dev->device.ops->mask_interrupts) {
 		ret = dev->device.ops->mask_interrupts(dev);
 		if (ret)
@@ -1811,6 +1822,28 @@ static int cpu_accel_mock_mmap_mmio(struct cpu_accel_device *dev,
 	return 0;
 }
 
+static int cpu_accel_mock_validate_interrupt_affinity(struct cpu_accel_device *dev)
+{
+	unsigned int index;
+	int route_cpu;
+	int ret;
+
+	ret = cpu_accel_mock_fault("validate_interrupt_affinity");
+	if (ret)
+		return ret;
+
+	route_cpu = READ_ONCE(cpu_accel_mock_provider_route_irq_cpu);
+	if (route_cpu < 0)
+		return 0;
+	if ((unsigned int)route_cpu >= nr_cpu_ids)
+		return -EINVAL;
+	for (index = 0; index < dev->domain_config.cpu_count; index++) {
+		if (dev->domain_config.cpus[index] == (unsigned int)route_cpu)
+			return -EPERM;
+	}
+	return 0;
+}
+
 static int cpu_accel_mock_release(struct cpu_accel_device *dev)
 {
 	int ret = cpu_accel_mock_fault("release");
@@ -1869,6 +1902,8 @@ static const struct cpu_accel_provider_ops cpu_accel_mock_provider_ops = {
 	.map_mmio = cpu_accel_mock_map_mmio,
 	.unmap_mmio = cpu_accel_mock_unmap_mmio,
 	.mmap_mmio = cpu_accel_mock_mmap_mmio,
+	.validate_interrupt_affinity =
+		cpu_accel_mock_validate_interrupt_affinity,
 	.mask_interrupts = cpu_accel_mock_mask_interrupts,
 	.unmask_interrupts = cpu_accel_mock_unmask_interrupts,
 	.begin_quiesce = cpu_accel_mock_begin_quiesce,
@@ -2153,6 +2188,12 @@ static int cpu_accel_vfio_mask_interrupts(struct cpu_accel_device *dev)
 	return -EOPNOTSUPP;
 }
 
+static int cpu_accel_vfio_validate_interrupt_affinity(struct cpu_accel_device *dev)
+{
+	(void)dev;
+	return -EOPNOTSUPP;
+}
+
 static int cpu_accel_vfio_unmask_interrupts(struct cpu_accel_device *dev)
 {
 	(void)dev;
@@ -2191,6 +2232,8 @@ static const struct cpu_accel_provider_ops cpu_accel_vfio_iommufd_provider_ops =
 	.unmap_dma = cpu_accel_vfio_unmap_dma,
 	.map_mmio = cpu_accel_vfio_map_mmio,
 	.unmap_mmio = cpu_accel_vfio_unmap_mmio,
+	.validate_interrupt_affinity =
+		cpu_accel_vfio_validate_interrupt_affinity,
 	.mask_interrupts = cpu_accel_vfio_mask_interrupts,
 	.unmask_interrupts = cpu_accel_vfio_unmask_interrupts,
 	.begin_quiesce = cpu_accel_vfio_begin_quiesce,
@@ -2746,6 +2789,7 @@ static void cpu_accel_watchdog(struct timer_list *timer)
 static void cpu_accel_reset_shared(struct cpu_accel_device *dev)
 {
 	memset(dev->shared, 0, CPU_ACCEL_MAP_SIZE);
+	dev->domain_result = 0;
 	dev->shared->abi_version = dev->selected_abi;
 	dev->shared->struct_size = sizeof(*dev->shared);
 	dev->shared->layout_fingerprint = CPU_ACCEL_LAYOUT_FINGERPRINT();

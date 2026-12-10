@@ -2469,8 +2469,12 @@ static int cpu_accel_device_mmio_map(struct cpu_accel_device *dev,
 			&dev->device.mappings[index];
 
 		if (candidate->live &&
-		    candidate->mapping_type == CPU_ACCEL_DEVICE_MAPPING_MMIO)
+		    candidate->mapping_type == CPU_ACCEL_DEVICE_MAPPING_MMIO) {
 			mmio_mapping_count++;
+			if (candidate->bar_index == map->bar_index &&
+			    candidate->worker_index == map->worker_index)
+				return -EINVAL;
+		}
 		if (!mapping && !candidate->live)
 			mapping = candidate;
 	}

@@ -208,6 +208,8 @@ static void test_device_contract(struct cpu_accel_handle *handle)
 	struct cpu_accel_region_ref region_ref = {};
 	void *region_mapping;
 	uint64_t device_epoch;
+	uint32_t mmio_mapping_id;
+	uint64_t mmio_mmap_token;
 	struct cpu_accel_abi_select select = {
 		.requested_abi = CPU_ACCEL_ABI_DOMAIN_VERSION,
 	};
@@ -494,6 +496,30 @@ static void test_device_contract(struct cpu_accel_handle *handle)
 			     ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_MMIO_MAP,
 				   &mmio_map), EINVAL);
 	mmio_map.worker_index = 0;
+	mmio_map.flags = 1;
+	errno = 0;
+	expect_ioctl_failure("map MMIO with unknown flag",
+			     ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_MMIO_MAP,
+				   &mmio_map), EINVAL);
+	mmio_map.flags = 0;
+	mmio_map.mapping_id = 1;
+	errno = 0;
+	expect_ioctl_failure("map MMIO with output mapping ID set",
+			     ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_MMIO_MAP,
+				   &mmio_map), EINVAL);
+	mmio_map.mapping_id = 0;
+	mmio_map.mmap_token = 1;
+	errno = 0;
+	expect_ioctl_failure("map MMIO with output token set",
+			     ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_MMIO_MAP,
+				   &mmio_map), EINVAL);
+	mmio_map.mmap_token = 0;
+	mmio_map.reserved_words[0] = 1;
+	errno = 0;
+	expect_ioctl_failure("map MMIO with reserved word",
+			     ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_MMIO_MAP,
+				   &mmio_map), EINVAL);
+	mmio_map.reserved_words[0] = 0;
 	set_mock_provider_fail_op("map_mmio");
 	errno = 0;
 	expect_ioctl_failure("map mock MMIO with provider failure",
@@ -508,6 +534,8 @@ static void test_device_contract(struct cpu_accel_handle *handle)
 		fprintf(stderr, "mock MMIO mapping outputs were not returned\n");
 		exit(1);
 	}
+	mmio_mapping_id = mmio_map.mapping_id;
+	mmio_mmap_token = mmio_map.mmap_token;
 
 	mapping_info.device_epoch = attach.device_epoch;
 	mapping_info.mapping_id = mmio_map.mapping_id;
@@ -529,16 +557,22 @@ static void test_device_contract(struct cpu_accel_handle *handle)
 		fprintf(stderr, "invalid mock MMIO mapping count\n");
 		exit(1);
 	}
+	mmio_map.mapping_id = 0;
+	mmio_map.mmap_token = 0;
+	errno = 0;
+	expect_ioctl_failure("map duplicate MMIO worker mapping",
+			     ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_MMIO_MAP,
+				   &mmio_map), EINVAL);
 	errno = 0;
 	if (mmap(NULL, mmio_map.size_bytes, PROT_READ | PROT_WRITE,
-		 MAP_SHARED, handle->fd, mmio_map.mmap_token) != MAP_FAILED ||
+		 MAP_SHARED, handle->fd, mmio_mmap_token) != MAP_FAILED ||
 	    errno != EACCES) {
 		fprintf(stderr, "manager mapped a mock MMIO region\n");
 		exit(1);
 	}
 
 	mapping_ref.device_epoch = attach.device_epoch;
-	mapping_ref.mapping_id = mmio_map.mapping_id;
+	mapping_ref.mapping_id = mmio_mapping_id;
 	set_mock_provider_fail_op("unmap_mmio");
 	errno = 0;
 	expect_ioctl_failure("unmap mock MMIO with provider failure",
@@ -722,11 +756,11 @@ static void test_device_mapping_limits(struct cpu_accel_handle *handle)
 	mmio_map.device_epoch = attach.device_epoch;
 	mmio_map.size_bytes = 4096;
 	mmio_map.bar_index = 0;
-	mmio_map.worker_index = 0;
 	for (index = 0; index <= CPU_ACCEL_MAX_DEVICE_MMIO_MAPPINGS;
 	     index++) {
 		mmio_map.mapping_id = 0;
 		mmio_map.mmap_token = 0;
+		mmio_map.worker_index = index;
 		errno = 0;
 		if (index < CPU_ACCEL_MAX_DEVICE_MMIO_MAPPINGS) {
 			if (ioctl(handle->fd,
@@ -740,10 +774,11 @@ static void test_device_mapping_limits(struct cpu_accel_handle *handle)
 			}
 			mmio_mapping_ids[index] = mmio_map.mapping_id;
 		} else {
-			expect_ioctl_failure("exceed MMIO mapping limit",
+			mmio_map.worker_index = 0;
+			expect_ioctl_failure("reject duplicate MMIO mapping at limit",
 					     ioctl(handle->fd,
 						   CPU_ACCEL_IOC_DEVICE_MMIO_MAP,
-						   &mmio_map), EBUSY);
+						   &mmio_map), EINVAL);
 		}
 	}
 

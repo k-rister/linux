@@ -360,6 +360,53 @@ Evidence is retained in
 This validates mock-provider lifecycle failure handling only; it does not
 claim physical BAR access, real physical DMA, or an active real dataplane.
 
+## Negative MMIO admission follow-up
+
+MMIO admission now rejects a second live mapping for the same
+`(bar_index, worker_index)` pair with `EINVAL` before selecting a new slot or
+calling the provider. The ABI contract covers invalid size and BAR selection,
+invalid worker selection, unknown flags, preset output mapping ID or token,
+reserved words, provider `map_mmio` failure, and a duplicate request. It also
+verifies that a successful request returns a mapping ID and token, that the
+manager cannot map the worker token, and that provider `unmap_mmio` failure
+does not consume the mapping. The limit test maps all 16 mock-provider slots
+with distinct worker indices, then rejects a further duplicate worker-0 request.
+
+ABI 26 maps one complete provider BAR. It has no user-visible offset or
+cache-mode request: the provider validates the exact 4096-byte BAR 0 extent,
+and the installed VMA is uncached. Worker execution denial is covered by the
+SMP mock-device path, which rejects changing the MMIO VMA to executable before
+domain join.
+
+| Negative MMIO admission artifact | SHA-256 |
+|---|---|
+| `cpu_accel.ko` | `4146d1c264efb8b5f26928cfe4ee2b5099facfbdc9dceddb065b19a05aca38e1` |
+| `test-uapi-contract` | `b391e1e9a10d4357fc7b6c1d1f165aa6b8c52282183b36799e9b6eeef99cfb93` |
+| `test-uapi-lifecycle` | `6e838e5d030907a6e3e7381a808491f98f285a130a79b9e132746a84dfea7838` |
+| `cpu-accel-testctl` | `60b58a156df86e95e8abad1748def5f4f666c282668ae12de4ffbb903b33ccc6` |
+| `results-mmio-negative-abi-r1.log` | `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855` |
+| `results-mmio-negative-lifecycle-r1.log` | `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855` |
+| `results-mmio-negative-smp-r1.log` | `c2adfb5c35be8791250393005af39c5573bd204d1ea90b229b61cfb71b6b9c72` |
+
+| Negative MMIO admission gate | Result |
+|---|---|
+| Focused userspace tool builds | Pass |
+| Simon-config `cpu_accel.ko` build and insertion | Pass |
+| `git diff --check` and strict checkpatch | Pass, 0 errors, 0 warnings, 0 checks |
+| Post-update `SPHINXDIRS=accel htmldocs` | Pass |
+| ABI negative-admission matrix | Pass, `ABI_STATUS=0` at `2026-12-10T20:44:05Z` |
+| Lifecycle regression | Pass, `LIFECYCLE_STATUS=0` at `2026-12-10T20:44:05Z` |
+| Two-worker sealed MMIO regression | Pass, `TEST_STATUS=0` at `2026-12-10T20:44:32Z` |
+| Module and failure-parameter residue | Pass with refcount 0 and empty `mock_provider_fail_op` |
+| Dmesg residue | Pass with `cpu_accel` count 9 and global count 1321 before and after |
+
+Remote evidence is retained in
+`/root/accel-phase11-vfio-r3-7.3.0-accel-phase11-vfio-3/mmio-negative-r1/`.
+The regression reported one DMA mapping and two MMIO mappings while active,
+then both workers completed with result zero. `P11-MMIO-03` is closed for the
+mock-provider ABI boundary. This does not claim physical BAR access, real
+physical DMA, or an active real dataplane.
+
 ## Evidence
 
 Canonical remote evidence is retained under `/root/accel-phase11`:

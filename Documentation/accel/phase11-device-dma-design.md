@@ -2,11 +2,12 @@
 
 Date: 2026-12-07
 Branch: `codex/accelerator-v7.3-rebase`
-Status: approved design; ABI 26 objects, mock-provider control plane,
+	Status: approved design; ABI 26 objects, mock-provider control plane,
 	mock MMIO control-plane mapping, sealed-worker provider-page exposure,
-	internal provider-ops boundary, mock-provider fault injection, and
-	VFIO/IOMMUFD admission are implemented, including contained out-of-range
-	provider-page faults; no SDK or runtime integration
+	internal provider-ops boundary, mock-provider fault injection, VFIO and
+	IOMMUFD admission, and negative MMIO admission are implemented, including
+	duplicate-pair rejection and contained out-of-range provider-page faults;
+	no SDK or runtime integration
 
 ## Objective
 

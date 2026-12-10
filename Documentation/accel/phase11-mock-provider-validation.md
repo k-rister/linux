@@ -233,7 +233,7 @@ before the workload continues through its normal stop path.
 |---|---|
 | Local `cpu-accel-testctl` build | Pass |
 | `git diff --check` and strict checkpatch | Pass, 0 errors, 0 warnings, 0 checks |
-| Simon-config `SPHINXDIRS=accel htmldocs` | Pass |
+| Post-update `SPHINXDIRS=accel htmldocs` | Pass |
 | Simon active DMA map/unmap immutability | Pass at `2026-12-09T19:11:38Z` |
 | Simon module refcount, failure parameter, and dmesg check | Pass with refcount 0, empty failure parameter, and an unchanged `cpu_accel` dmesg count |
 
@@ -261,6 +261,17 @@ the observed value in the workload region, and rejects mismatched data. The
 same active path continues to reject MMIO map and unmap requests with `EBUSY`
 while preserving the live mapping count.
 
+The `P11-MMIO-02` follow-up selects either worker with
+`--smp-mmio-fault-worker`. After the worker records successful fixed-width
+accesses, it reads exactly one byte at the first address beyond the provider
+page and must receive `SIGSEGV`. The manager requires the selected worker to
+recover as `ERROR/-ESRCH`, the sibling to finish as `COMPLETE/0`, the domain
+to become `ERROR/-ESRCH`, the root CPU mode to return to Linux, and all
+workers to report no context switches, migration, or user escapes. The final
+device must be `ATTACHED` with zero DMA and MMIO mappings and result zero.
+Workers are made non-dumpable before domain join so Linux does not invoke its
+core-dump helper while the protected worker owner is atomic.
+
 | Sealed-worker MMIO artifact | SHA-256 |
 |---|---|
 | `cpu_accel.ko` | `f4c4ad8890aa44c405e18798ddb49a02a31cb64919111e476e7c8e4da1b39e39` |
@@ -268,6 +279,17 @@ while preserving the live mapping count.
 | `test-uapi-contract` | `52291e583bfef2b7656b91f6f882c69871f1ee0ede0f8083d781b474e4b031c3` |
 | `test-uapi-lifecycle` | `2d7129184d0316a5f6152d6241e5e8f746a38217d7f9916b1aae0020614c1370` |
 | `results-sealed-worker-mmio-r3.log` | `39bdb743f053e5f369925b47824b5052b6ae5492031306dc36cecf86511f14cb` |
+
+| Out-of-range MMIO artifact | SHA-256 |
+|---|---|
+| `cpu_accel.ko` | `f4c4ad8890aa44c405e18798ddb49a02a31cb64919111e476e7c8e4da1b39e39` |
+| `cpu-accel-testctl` | `60b58a156df86e95e8abad1748def5f4f666c282668ae12de4ffbb903b33ccc6` |
+| `test-uapi-contract` | `52291e583bfef2b7656b91f6f882c69871f1ee0ede0f8083d781b474e4b031c3` |
+| `test-uapi-lifecycle` | `2d7129184d0316a5f6152d6241e5e8f746a38217d7f9916b1aae0020614c1370` |
+| `results-mmio-fault-abi-r3.log` | `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855` |
+| `results-mmio-fault-lifecycle-r3.log` | `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855` |
+| `results-mmio-fault-worker0-r3.log` | `878f40d0a3de13013385f3907eb08fad8eb5782ff9eefaf9ccb84f4fbb39c5dc` |
+| `results-mmio-fault-worker1-r3.log` | `0ebc6cda303cee76265037249929034f7a0ce24babfd89414a56d3b2212fd749` |
 
 | Sealed-worker MMIO gate | Result |
 |---|---|
@@ -277,7 +299,7 @@ while preserving the live mapping count.
 | Simon-config `SPHINXDIRS=accel htmldocs` | Pass |
 | Clean ABI and lifecycle gates | Pass, `CONTRACT_STATUS=0`, `LIFECYCLE_STATUS=0` |
 | Target sealed-worker MMIO execution | Pass, `TEST_STATUS=0` |
-| Contained out-of-range worker fault | Open |
+| Contained out-of-range worker fault | Pass for workers 0 and 1 |
 | Physical BAR, real physical DMA, or active real-dataplane behavior | Not claimed |
 
 The direct non-Crucible Simon run completed at `2026-12-09T22:23:19Z` on kernel
@@ -288,7 +310,21 @@ tools, returned `TEST_STATUS=0`, and left the final module refcount at zero with
 mapping for each of the two sealed workers. The `cpu_accel` dmesg count stayed
 at two lines before and after the run. The staged evidence is retained in
 `/root/accel-phase11-vfio-r3-7.3.0-accel-phase11-vfio-3/sealed-mmio-r2/`.
-The out-of-range access-control row remains `P11-MMIO-02`.
+The `P11-MMIO-02` direct non-Crucible Simon runs completed at
+`2026-12-10T17:55:13Z` and `2026-12-10T17:55:24Z` on kernel
+`7.3.0-accel-phase11-vfio-3`. Both used `--cpus 4,5`, `user-oslat`, the mock
+device, and a one-second target duration. ABI and lifecycle returned zero. In
+each run the selected worker reported `ERROR/-ESRCH`, `mmio_test_valid=1`, and
+no context switch, migration, or user escape; the sibling reported
+`COMPLETE/0`. The final mock device was `ATTACHED` with zero DMA mappings,
+zero MMIO mappings, and result zero. The module refcount returned to zero,
+`mock_provider_fail_op` remained empty, and the `cpu_accel` dmesg count stayed
+at eight lines; the global dmesg count increased by two lines per run from the
+expected user fault. Evidence is retained in
+`/root/accel-phase11-vfio-r3-7.3.0-accel-phase11-vfio-3/mmio-fault-r3/`.
+This closes contained access testing for synthetic provider-backed pages only;
+it does not claim physical BAR access, real physical DMA, or an active real
+dataplane.
 
 ## Evidence
 

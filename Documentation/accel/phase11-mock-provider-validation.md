@@ -555,6 +555,64 @@ Remote evidence is retained in
 does not claim physical BAR access, physical DMA, physical interrupt routing,
 real event delivery, an active real dataplane, or Phase 11 completion.
 
+## Synthetic normal-quiesce follow-up
+
+The mock provider has a test-only synthetic DMA-busy model for the normal
+cooperative terminal path. A nonzero `mock_provider_dma_busy_delay_ms` arms the
+state during the initial activation mask, `begin_quiesce` records one busy
+interval and sleeps for the bounded delay before clearing it, and `end_quiesce`
+rejects while the state remains busy. Both unmap operations also reject while
+the synthetic DMA-busy state is set. The mock provider exports the configured
+delay, the number of recorded busy intervals, and a successful-operation
+sequence counter as module parameters; release clears the transient busy state.
+
+The SMP userspace tool adds a test-only
+`--mock-device-dma-busy-delay-ms N` option. It is limited to a two-CPU
+`user-oslat` mock-device domain, cannot be combined with worker escape, MMIO
+fault, worker-admission failure, or provider-unmap fault modes, and accepts a
+bounded delay from 1 to 1000 ms. The focused case snapshots the two counters,
+arms a 25 ms synthetic busy interval, reaches an active device with one DMA
+mapping and one MMIO mapping per worker, lets the normal terminal path run,
+and requires one busy interval and five sequence steps: successful begin,
+successful end, one DMA unmap, and two MMIO unmaps. The tool restores the delay
+to zero on every exit path.
+
+The lifecycle reruns exposed two post-start arming races. The terminal-failure
+gate armed `begin_quiesce` or `end_quiesce` failure after `DOMAIN_START`, but
+the kernel worker could terminalize during that syscall before the test armed
+the fault. The active-event gate also performed an extra device-status call
+between start and arming its request. The lifecycle test now arms terminal
+faults before start and arms the active-event request after the inactive check
+so the first active status consumes it.
+
+| Normal-quiesce artifact | SHA-256 |
+|---|---|
+| `cpu_accel.ko` | `ba9d921ac2bb24b85cc4c1e40e62fc3c9a414bdf89b04086d2c9d79ec1940448` |
+| `test-uapi-contract` | `b391e1e9a10d4357fc7b6c1d1f165aa6b8c52282183b36799e9b6eeef99cfb93` |
+| `test-uapi-lifecycle` | `eff87e12e083bbe510de28a62461e137dc9dd2f9bbe3f28a3f1346785d59237b` |
+| `cpu-accel-testctl` | `f4eb96def8cc52d8f4de6e6fbc8bb129184fa1117ec4bb3746b62642d04bcca2` |
+
+| Normal-quiesce gate | Result |
+|---|---|
+| Focused userspace tool builds | Pass |
+| Simon-config `cpu_accel.ko` build and insertion | Pass at `2026-12-11T17:36:10Z` |
+| `git diff --check` and strict checkpatch | Pass, 0 errors, 0 warnings, 0 checks |
+| Post-update `SPHINXDIRS=accel htmldocs` | Pass |
+| ABI contract | Pass, `ABI_STATUS=0` at `2026-12-11T17:51:07Z` |
+| Lifecycle suite | Pass with deterministic pre-start terminal-failure and active-event arming at `2026-12-11T17:50:55Z` |
+| Focused synthetic busy quiesce | Pass with `busy_count_delta=1`, `sequence_delta=5`, complete two-worker result zero, and Linux mode at `2026-12-11T20:27:46Z` |
+| Device cleanup | Pass with attached state, zero DMA mappings, zero MMIO mappings, and zero result |
+| Normal two-worker mock regression | Pass with active device, one DMA mapping, two MMIO mappings, and both workers completed at `2026-12-11T20:27:58Z` |
+| Module and parameter residue | Pass with refcount 0, empty `mock_provider_fail_op`, busy delay 0, busy count 2, sequence 62, route CPU `-1`, trigger 0, and event count 1 at `2026-12-11T20:28:32Z` |
+| Dmesg residue | Pass with `cpu_accel` count 9 before and after |
+
+Remote evidence is retained in
+`/root/accel-phase11-vfio-r3-7.3.0-accel-phase11-vfio-3/life02-quiesce-r1/`.
+`P11-LIFE-02` is closed for this synthetic mock-provider normal-quiesce
+control-plane model. It does not perform real DMA, claim a physical dataplane,
+or remove the remaining forced-recovery, provider-failure, and physical-device
+validation gates.
+
 ## Evidence
 
 Canonical remote evidence is retained under `/root/accel-phase11`:

@@ -4,6 +4,7 @@
 #include <linux/capability.h>
 #include <linux/completion.h>
 #include <linux/cpu.h>
+#include <linux/delay.h>
 #include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/init.h>
@@ -559,6 +560,10 @@ static int cpu_accel_mock_provider_route_irq_cpu = -1;
 static int cpu_accel_mock_provider_signal_active_event;
 static u64 cpu_accel_mock_provider_event_count;
 static int cpu_accel_mock_provider_event_cpu = -1;
+static unsigned int cpu_accel_mock_provider_dma_busy_delay_ms;
+static bool cpu_accel_mock_provider_dma_busy;
+static u64 cpu_accel_mock_provider_dma_busy_count;
+static u64 cpu_accel_mock_provider_quiesce_sequence;
 
 module_param_named(max_region_bytes, cpu_accel_max_region_bytes, ullong, 0644);
 MODULE_PARM_DESC(max_region_bytes, "Maximum bytes per cpu-accel region");
@@ -592,6 +597,18 @@ module_param_named(mock_provider_event_cpu,
 		   cpu_accel_mock_provider_event_cpu, int, 0444);
 MODULE_PARM_DESC(mock_provider_event_cpu,
 		 "CPU that handled the last test-only device event");
+module_param_named(mock_provider_dma_busy_delay_ms,
+		   cpu_accel_mock_provider_dma_busy_delay_ms, uint, 0644);
+MODULE_PARM_DESC(mock_provider_dma_busy_delay_ms,
+		 "test-only synthetic DMA busy interval before quiesce");
+module_param_named(mock_provider_dma_busy_count,
+		   cpu_accel_mock_provider_dma_busy_count, ullong, 0444);
+MODULE_PARM_DESC(mock_provider_dma_busy_count,
+		 "test-only synthetic DMA busy interval count");
+module_param_named(mock_provider_quiesce_sequence,
+		   cpu_accel_mock_provider_quiesce_sequence, ullong, 0444);
+MODULE_PARM_DESC(mock_provider_quiesce_sequence,
+		 "test-only mock-provider quiesce and unmap sequence count");
 
 static void cpu_accel_worker_state_write(struct cpu_accel_worker *worker,
 					 u32 state);
@@ -1770,10 +1787,12 @@ static int cpu_accel_mock_unmap_dma(struct cpu_accel_device *dev,
 {
 	int ret = cpu_accel_mock_fault("unmap_dma");
 
-	(void)dev;
 	(void)mapping;
 	if (ret)
 		return ret;
+	if (READ_ONCE(cpu_accel_mock_provider_dma_busy))
+		return -EBUSY;
+	cpu_accel_mock_provider_quiesce_sequence++;
 	return 0;
 }
 
@@ -1804,13 +1823,15 @@ static int cpu_accel_mock_unmap_mmio(struct cpu_accel_device *dev,
 {
 	int ret = cpu_accel_mock_fault("unmap_mmio");
 
-	(void)dev;
 	if (ret)
 		return ret;
+	if (READ_ONCE(cpu_accel_mock_provider_dma_busy))
+		return -EBUSY;
 	if (mapping->provider_private) {
 		__free_page(virt_to_page(mapping->provider_private));
 		mapping->provider_private = NULL;
 	}
+	cpu_accel_mock_provider_quiesce_sequence++;
 	return 0;
 }
 
@@ -1881,6 +1902,7 @@ static int cpu_accel_mock_release(struct cpu_accel_device *dev)
 
 	if (ret)
 		return ret;
+	WRITE_ONCE(cpu_accel_mock_provider_dma_busy, false);
 	for (index = 0; index < ARRAY_SIZE(dev->device.mappings); index++) {
 		struct cpu_accel_device_mapping *mapping =
 			&dev->device.mappings[index];
@@ -1895,8 +1917,15 @@ static int cpu_accel_mock_release(struct cpu_accel_device *dev)
 
 static int cpu_accel_mock_mask_interrupts(struct cpu_accel_device *dev)
 {
-	(void)dev;
-	return cpu_accel_mock_fault("mask_interrupts");
+	int ret = cpu_accel_mock_fault("mask_interrupts");
+
+	if (ret)
+		return ret;
+	if ((dev->device.state == CPU_ACCEL_DEVICE_STATE_ATTACHED ||
+	     dev->device.state == CPU_ACCEL_DEVICE_STATE_PREPARED) &&
+	    READ_ONCE(cpu_accel_mock_provider_dma_busy_delay_ms))
+		WRITE_ONCE(cpu_accel_mock_provider_dma_busy, true);
+	return 0;
 }
 
 static int cpu_accel_mock_unmask_interrupts(struct cpu_accel_device *dev)
@@ -1907,14 +1936,33 @@ static int cpu_accel_mock_unmask_interrupts(struct cpu_accel_device *dev)
 
 static int cpu_accel_mock_begin_quiesce(struct cpu_accel_device *dev)
 {
+	unsigned int delay_ms;
+	int ret = cpu_accel_mock_fault("begin_quiesce");
+
 	(void)dev;
-	return cpu_accel_mock_fault("begin_quiesce");
+	if (ret)
+		return ret;
+	if (READ_ONCE(cpu_accel_mock_provider_dma_busy)) {
+		cpu_accel_mock_provider_dma_busy_count++;
+		delay_ms = cpu_accel_mock_provider_dma_busy_delay_ms;
+		msleep(delay_ms);
+		WRITE_ONCE(cpu_accel_mock_provider_dma_busy, false);
+	}
+	cpu_accel_mock_provider_quiesce_sequence++;
+	return 0;
 }
 
 static int cpu_accel_mock_end_quiesce(struct cpu_accel_device *dev)
 {
+	int ret = cpu_accel_mock_fault("end_quiesce");
+
 	(void)dev;
-	return cpu_accel_mock_fault("end_quiesce");
+	if (ret)
+		return ret;
+	if (READ_ONCE(cpu_accel_mock_provider_dma_busy))
+		return -EBUSY;
+	cpu_accel_mock_provider_quiesce_sequence++;
+	return 0;
 }
 
 static int cpu_accel_mock_reset(struct cpu_accel_device *dev)

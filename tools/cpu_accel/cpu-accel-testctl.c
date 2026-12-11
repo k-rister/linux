@@ -41,6 +41,7 @@ extern const unsigned int __rseq_size __attribute__((weak));
 /* A1: fixed-point scale for cycles-per-ns (milli-cycles) so a non-integer-GHz
  * TSC is not truncated to a whole integer by the calibration. */
 #define CPU_ACCEL_CP_SCALE	1000UL
+#define CPU_ACCEL_MAX_MOCK_DMA_BUSY_DELAY_MS	1000
 
 static volatile sig_atomic_t interrupted;
 
@@ -1486,6 +1487,7 @@ static void usage(FILE *stream, const char *program)
 		"      [--cpus CPU[,CPU...]] (multi-CPU user-oslat)\n"
 		"      [--mock-device] (attach mock device to SMP domain)\n"
 		"      [--mock-device-fail-unmap] (inject DMA unmap failure)\n"
+		"      [--mock-device-dma-busy-delay-ms N] (test synthetic DMA quiesce ordering)\n"
 		"      [--queue-capacity N] (power-of-two SPSC slots)\n"
 		"      [--smp-fail-worker N] (expect one worker to fail)\n"
 		"      [--smp-mmio-fault-worker N] (expect one out-of-range MMIO fault)\n"
@@ -1529,6 +1531,64 @@ static int set_mock_provider_fail_op(const char *operation)
 	if (!parameter)
 		return -1;
 	write_result = fprintf(parameter, "%s\n", operation ? operation : "");
+	if (write_result < 0 || fclose(parameter)) {
+		if (!errno)
+			errno = EIO;
+		return -1;
+	}
+	return 0;
+}
+
+static int read_mock_provider_u64(const char *name, uint64_t *value)
+{
+	char path[PATH_MAX];
+	unsigned long long read_value;
+	FILE *parameter;
+	int path_len;
+
+	path_len = snprintf(path, sizeof(path),
+			    "/sys/module/cpu_accel/parameters/%s", name);
+	if (path_len < 0 || (size_t)path_len >= sizeof(path)) {
+		errno = ENAMETOOLONG;
+		return -1;
+	}
+	parameter = fopen(path, "r");
+	if (!parameter)
+		return -1;
+	if (fscanf(parameter, "%llu", &read_value) != 1) {
+		if (!errno)
+			errno = EIO;
+		fclose(parameter);
+		return -1;
+	}
+	*value = read_value;
+	if (fclose(parameter)) {
+		if (!errno)
+			errno = EIO;
+		return -1;
+	}
+	return 0;
+}
+
+static int write_mock_provider_u64(const char *name, uint64_t value)
+{
+	char path[PATH_MAX];
+	int path_len;
+	FILE *parameter;
+	int write_result;
+
+	path_len = snprintf(path, sizeof(path),
+			    "/sys/module/cpu_accel/parameters/%s", name);
+	if (path_len < 0 || (size_t)path_len >= sizeof(path)) {
+		errno = ENAMETOOLONG;
+		return -1;
+	}
+	parameter = fopen(path, "w");
+
+	if (!parameter)
+		return -1;
+	write_result = fprintf(parameter, "%llu\n",
+			       (unsigned long long)value);
 	if (write_result < 0 || fclose(parameter)) {
 		if (!errno)
 			errno = EIO;
@@ -2958,7 +3018,8 @@ static int run_smp_user_workload(const struct cpu_accel_config *requested,
 				 uint64_t queue_capacity,
 				 uint64_t join_delay_ms,
 				 bool mock_device,
-				 bool mock_device_fail_unmap)
+				 bool mock_device_fail_unmap,
+				 unsigned int mock_device_dma_busy_delay_ms)
 {
 	struct cpu_accel_handle handle;
 	struct cpu_accel_capabilities capabilities = {};
@@ -3007,6 +3068,11 @@ static int run_smp_user_workload(const struct cpu_accel_config *requested,
 	bool expected_failure = fail_worker != UINT_MAX;
 	bool mmio_fault = mmio_fault_worker != UINT_MAX;
 	bool admission_failure = admission_fail_worker != UINT_MAX;
+	bool mock_dma_quiesce = mock_device_dma_busy_delay_ms != 0;
+	uint64_t mock_dma_busy_count = 0;
+	uint64_t mock_quiesce_sequence = 0;
+	uint64_t final_mock_dma_busy_count = 0;
+	uint64_t final_mock_quiesce_sequence = 0;
 	int ret = 1;
 
 	if (cpu_accel_open(&handle) < 0) {
@@ -3016,6 +3082,20 @@ static int run_smp_user_workload(const struct cpu_accel_config *requested,
 	if (cpu_accel_get_capabilities(&handle, &capabilities) < 0) {
 		perror("get SMP workload region capabilities");
 		goto out_close;
+	}
+	if (mock_dma_quiesce) {
+		if (read_mock_provider_u64("mock_provider_dma_busy_count",
+					   &mock_dma_busy_count) ||
+		    read_mock_provider_u64("mock_provider_quiesce_sequence",
+					   &mock_quiesce_sequence)) {
+			perror("read SMP mock DMA quiesce counters");
+			goto out_close;
+		}
+		if (write_mock_provider_u64("mock_provider_dma_busy_delay_ms",
+					    mock_device_dma_busy_delay_ms)) {
+			perror("arm SMP mock synthetic DMA busy state");
+			goto out_close;
+		}
 	}
 	if (pin_control_cpu() < 0) {
 		perror("pin SMP control process to CPU 0");
@@ -3473,6 +3553,14 @@ static int run_smp_user_workload(const struct cpu_accel_config *requested,
 		perror("get final SMP accelerator status");
 		ret = 1;
 	}
+	if (mock_dma_quiesce &&
+	    (read_mock_provider_u64("mock_provider_dma_busy_count",
+				    &final_mock_dma_busy_count) ||
+	     read_mock_provider_u64("mock_provider_quiesce_sequence",
+				    &final_mock_quiesce_sequence))) {
+		perror("read final SMP mock DMA quiesce counters");
+		ret = 1;
+	}
 	if (mock_device) {
 		device_status.device_epoch = device_attach.device_epoch;
 		if (ioctl(handle.fd, CPU_ACCEL_IOC_DEVICE_STATUS,
@@ -3501,6 +3589,44 @@ static int run_smp_user_workload(const struct cpu_accel_config *requested,
 			       device_status.mmio_mapping_count,
 			       device_status.result);
 		}
+	}
+	if (mock_dma_quiesce) {
+		uint64_t busy_count_delta;
+		uint64_t quiesce_sequence_delta;
+		bool counter_valid = final_mock_dma_busy_count >=
+			mock_dma_busy_count &&
+			final_mock_quiesce_sequence >= mock_quiesce_sequence;
+
+		if (counter_valid) {
+			busy_count_delta = final_mock_dma_busy_count -
+				mock_dma_busy_count;
+			quiesce_sequence_delta = final_mock_quiesce_sequence -
+				mock_quiesce_sequence;
+		} else {
+			busy_count_delta = 0;
+			quiesce_sequence_delta = 0;
+			ret = 1;
+		}
+		if (busy_count_delta != 1 ||
+		    quiesce_sequence_delta != 5 ||
+		    domain_status.state != CPU_ACCEL_STATE_COMPLETE ||
+		    domain_status.result ||
+		    domain_status.terminal_workers != cpu_count ||
+		    handle.shared->mode != CPU_ACCEL_MODE_LINUX) {
+			fprintf(stderr,
+				"SMP mock synthetic DMA quiesce ordering failed\n");
+			ret = 1;
+		}
+		for (unsigned int index = 0; index < cpu_count; index++) {
+			if (domain_status.worker_states[index] !=
+			    CPU_ACCEL_STATE_COMPLETE ||
+			    domain_status.worker_results[index] ||
+			    worker_shared[index]->mode != CPU_ACCEL_MODE_LINUX)
+				ret = 1;
+		}
+		printf("mock_dma_quiesce busy_count_delta=%llu sequence_delta=%llu\n",
+		       (unsigned long long)busy_count_delta,
+		       (unsigned long long)quiesce_sequence_delta);
 	}
 	if (expected_failure) {
 		if (domain_status.state != CPU_ACCEL_STATE_ESCAPED ||
@@ -3555,6 +3681,11 @@ out_domain:
 	if (mock_device_fail_unmap &&
 	    set_mock_provider_fail_op(NULL)) {
 		perror("clear SMP mock DMA unmap failure");
+		ret = 1;
+	}
+	if (mock_dma_quiesce &&
+	    write_mock_provider_u64("mock_provider_dma_busy_delay_ms", 0)) {
+		perror("clear SMP mock synthetic DMA busy state");
 		ret = 1;
 	}
 	if (domain_configured && cpu_accel_exit(&handle) < 0) {
@@ -3814,6 +3945,7 @@ static int run_workload(const char *program, int argc, char **argv)
 	bool cpu_selected = false;
 	bool mock_device = false;
 	bool mock_device_fail_unmap = false;
+	unsigned int mock_device_dma_busy_delay_ms = 0;
 	int persistent = 0;
 	int require_quiescent = 0;
 	int quarantine_irqs = 0;
@@ -3893,6 +4025,18 @@ static int run_workload(const char *program, int argc, char **argv)
 		} else if (!strcmp(argv[index], "--mock-device-fail-unmap")) {
 			mock_device = true;
 			mock_device_fail_unmap = true;
+		} else if (!strcmp(argv[index],
+				   "--mock-device-dma-busy-delay-ms") &&
+			   index + 1 < argc) {
+			if (parse_u64(argv[++index], &value) || !value ||
+			    value > CPU_ACCEL_MAX_MOCK_DMA_BUSY_DELAY_MS) {
+				fprintf(stderr,
+					"%s: invalid mock device DMA busy delay\n",
+					program);
+				return 2;
+			}
+			mock_device = true;
+			mock_device_dma_busy_delay_ms = value;
 		} else if (!strcmp(argv[index], "--duration-ms") &&
 			   index + 1 < argc) {
 			if (parse_u64(argv[++index], &value) ||
@@ -4026,6 +4170,18 @@ static int run_workload(const char *program, int argc, char **argv)
 				program);
 			return 2;
 		}
+		if (mock_device_dma_busy_delay_ms &&
+		    (!mock_device || mock_device_fail_unmap ||
+		     smp_fail_worker != UINT_MAX ||
+		     smp_mmio_fault_worker != UINT_MAX ||
+		     smp_admission_fail_worker != UINT_MAX ||
+		     config.workload != CPU_ACCEL_WORKLOAD_USER_OSLAT ||
+		     smp_cpu_count != 2)) {
+			fprintf(stderr,
+				"%s: --mock-device-dma-busy-delay-ms requires a two-CPU user-oslat mock-MMIO domain\n",
+				program);
+			return 2;
+		}
 		return run_smp_user_workload(&config, smp_cpus,
 					     smp_cpu_count,
 					     smp_fail_worker,
@@ -4034,7 +4190,8 @@ static int run_workload(const char *program, int argc, char **argv)
 					     queue_capacity,
 					     smp_join_delay_ms,
 					     mock_device,
-					     mock_device_fail_unmap);
+					     mock_device_fail_unmap,
+					     mock_device_dma_busy_delay_ms);
 	}
 	if (mock_device) {
 		fprintf(stderr,

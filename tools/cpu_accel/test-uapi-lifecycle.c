@@ -817,18 +817,9 @@ static void test_device_active_event(unsigned int cpu)
 		exit(1);
 	}
 
+	set_mock_provider_signal_active_event(1);
 	if (cpu_accel_domain_start(&handle) < 0)
 		fail("start device active-event test");
-	status.device_epoch = attach.device_epoch;
-	if (ioctl(handle.fd, CPU_ACCEL_IOC_DEVICE_STATUS, &status) < 0)
-		fail("get active device event status");
-	if (status.state != CPU_ACCEL_DEVICE_STATE_ACTIVE) {
-		fprintf(stderr, "device active-event test is not active\n");
-		exit(1);
-	}
-
-	event_count_before = read_mock_provider_event_count();
-	set_mock_provider_signal_active_event(1);
 	status.device_epoch = attach.device_epoch;
 	if (ioctl(handle.fd, CPU_ACCEL_IOC_DEVICE_STATUS, &status) < 0)
 		fail("signal active device event");
@@ -912,9 +903,9 @@ static void test_device_terminal_failure(unsigned int cpu,
 		fail("configure device terminal failure test");
 	if (ioctl(handle.fd, CPU_ACCEL_IOC_DEVICE_ATTACH, &attach) < 0)
 		fail("attach device terminal failure test device");
+	set_mock_provider_fail_op(operation);
 	if (cpu_accel_domain_start(&handle) < 0)
 		fail("start device terminal failure test");
-	set_mock_provider_fail_op(operation);
 	wait_for_domain_terminal(&handle, &domain_status);
 	set_mock_provider_fail_op(NULL);
 
@@ -923,7 +914,9 @@ static void test_device_terminal_failure(unsigned int cpu,
 		fail("get device terminal failure status");
 	if (status.state != CPU_ACCEL_DEVICE_STATE_FAILED ||
 	    status.result != -EIO) {
-		fprintf(stderr, "invalid device terminal failure status\n");
+		fprintf(stderr,
+			"invalid device terminal failure op %s state %u result %d\n",
+			operation, status.state, status.result);
 		exit(1);
 	}
 	if (cpu_accel_exit(&handle) < 0)

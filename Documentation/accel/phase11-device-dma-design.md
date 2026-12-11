@@ -6,8 +6,8 @@ Branch: `codex/accelerator-v7.3-rebase`
 	mock MMIO control-plane mapping, sealed-worker provider-page exposure,
 	internal provider-ops boundary, mock-provider fault injection, VFIO and
 	IOMMUFD admission, and negative MMIO admission are implemented, including
-	duplicate-pair rejection and contained out-of-range provider-page faults;
-	no SDK or runtime integration
+	duplicate-pair rejection, contained out-of-range provider-page faults, and
+	test-only synthetic busy-quiesce ordering; no SDK or runtime integration
 
 ## Objective
 
@@ -328,12 +328,13 @@ interrupt, rollback, and regression matrix is only a smoke test and must not be
 described as Phase 11 completion.
 
 Current mock-provider evidence closes `P11-IRQ-01` and `P11-IRQ-02` for
-synthetic vector-affinity admission and synthetic active events, and closes
-`P11-LIFE-01` for a deterministic worker-admission rollback after mock-device
-activation with one live DMA mapping and one live MMIO mapping per worker.
-Physical interrupt routing and masking policy, real event delivery, the
-remaining lifecycle and provider-failure gates, and all physical-device gates
-remain open.
+synthetic vector-affinity admission and synthetic active events, `P11-LIFE-01`
+for a deterministic worker-admission rollback after mock-device activation
+with one live DMA mapping and one live MMIO mapping per worker, and
+`P11-LIFE-02` for normal control-plane quiesce before unmap with synthetic
+mock-provider DMA-busy state. Physical interrupt routing and masking policy,
+real event delivery, the remaining lifecycle and provider-failure gates, and
+all physical-device gates remain open.
 
 ## Implementation order
 

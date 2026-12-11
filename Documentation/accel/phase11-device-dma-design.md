@@ -327,10 +327,13 @@ evidence. A physical-device result without the complete mapping, fault,
 interrupt, rollback, and regression matrix is only a smoke test and must not be
 described as Phase 11 completion.
 
-Current mock-provider evidence closes `P11-IRQ-01` and `P11-IRQ-02` only for
-synthetic vector-affinity admission and synthetic active events. Physical
-interrupt routing and masking policy, real event delivery, and all
-physical-device gates remain open.
+Current mock-provider evidence closes `P11-IRQ-01` and `P11-IRQ-02` for
+synthetic vector-affinity admission and synthetic active events, and closes
+`P11-LIFE-01` for a deterministic worker-admission rollback after mock-device
+activation with one live DMA mapping and one live MMIO mapping per worker.
+Physical interrupt routing and masking policy, real event delivery, the
+remaining lifecycle and provider-failure gates, and all physical-device gates
+remain open.
 
 ## Implementation order
 

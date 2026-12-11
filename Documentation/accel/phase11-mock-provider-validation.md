@@ -500,6 +500,61 @@ Remote evidence is retained in
 This does not claim real physical event delivery, real physical masking,
 physical BAR access, physical DMA, or an active real dataplane.
 
+## Domain rollback follow-up
+
+The SMP userspace tool adds a test-only admission-failure selector. The option
+is limited to a multi-CPU `user-oslat` mock-device domain and cannot be combined
+with the existing worker-escape, MMIO-fault, or provider-unmap failure modes.
+The selected worker passes an invalid zero stack length to
+`CPU_ACCEL_IOC_DOMAIN_WORKER_JOIN`; all other workers use the normal admission
+path.
+
+The focused case creates two workload regions, attaches the mock provider, maps
+one DMA region, maps one MMIO region per worker, configures and starts the
+domain, and forks both sealed workers. It therefore reaches the desired
+pre-admission state with an active device, one live DMA mapping, two live MMIO
+mappings, and one successful worker admission before the selected worker's
+CPU admission fails. The first run exposed a verifier bug that applied the
+normal completed-workload assertions to the failed-domain case and stale
+`ENTERING` mode telemetry on the worker that never became active. The verifier
+now uses admission-specific assertions, and the abort path publishes recovery
+then Linux mode for workers that never became active. The gate was rerun.
+
+The passing run requires the selected child to exit with the expected join
+failure, the domain to reach `ERROR` with result `-EINVAL` and all workers
+terminal, the manager and every worker mapping to return to Linux mode, the
+mock device to return to attached state, and both DMA and MMIO mapping counts
+to become zero. It also requires selected worker result `-EINVAL` and accepts
+only a completed unselected worker or the domain's explicit canceled-worker
+result. The result is then released, reset, and followed by a normal
+two-worker mock-device regression.
+
+| Rollback artifact | SHA-256 |
+|---|---|
+| `cpu_accel.ko` | `6dd72475f1b008664da91dc5f276d4ce1e0fbfc8baf02bc51683bc4fe42c8423` |
+| `test-uapi-contract` | `b391e1e9a10d4357fc7b6c1d1f165aa6b8c52282183b36799e9b6eeef99cfb93` |
+| `test-uapi-lifecycle` | `1c38db06a9a9b6d957e1ae0316e9fd76775ee1e7b2e32030508fdd5d1b5b01fd` |
+| `cpu-accel-testctl` | `872a25ff934c33c5e670ee23d88f45da96b438467a7ad5f69e341ebcaf0882af` |
+
+| Rollback gate | Result |
+|---|---|
+| Focused userspace tool builds | Pass |
+| Simon-config `cpu_accel.ko` build and insertion | Pass |
+| `git diff --check` and strict checkpatch | Pass, 0 errors, 0 warnings, 0 checks |
+| ABI contract | Pass at `2026-12-11T13:21:31Z` |
+| Lifecycle suite | Pass with owner CPU 4 at `2026-12-11T13:21:31Z` |
+| Admission-failure rollback | Pass with domain `ERROR`, result `-EINVAL`, two terminal workers, manager and worker Linux mode, selected worker result `-EINVAL` |
+| Device rollback | Pass with attached state, zero DMA mappings, zero MMIO mappings, and zero result |
+| Normal two-worker mock regression | Pass with active device, one DMA mapping, two MMIO mappings, and both workers completed with result zero |
+| Module and parameter residue | Pass with refcount 0, empty `mock_provider_fail_op`, route CPU `-1`, trigger 0, and event count 1 at `2026-12-11T13:23:07Z` |
+| Dmesg residue | Pass with `cpu_accel` count 9 before and after |
+
+Remote evidence is retained in
+`/root/accel-phase11-vfio-r3-7.3.0-accel-phase11-vfio-3/life01-rollback-r1/`.
+`P11-LIFE-01` is closed for this mock-provider worker-admission rollback. This
+does not claim physical BAR access, physical DMA, physical interrupt routing,
+real event delivery, an active real dataplane, or Phase 11 completion.
+
 ## Evidence
 
 Canonical remote evidence is retained under `/root/accel-phase11`:

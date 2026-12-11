@@ -1489,6 +1489,7 @@ static void usage(FILE *stream, const char *program)
 		"      [--queue-capacity N] (power-of-two SPSC slots)\n"
 		"      [--smp-fail-worker N] (expect one worker to fail)\n"
 		"      [--smp-mmio-fault-worker N] (expect one out-of-range MMIO fault)\n"
+		"      [--smp-admission-fail-worker N] (expect one worker admission to fail)\n"
 		"      [--smp-join-delay-ms N] (test final-worker startup delay)\n"
 		"      [--workload timestamp|memmove|user-region|user-cyclictest|\n"
 		"                   user-hang|user-reclaim|user-death|user-oslat]\n"
@@ -1795,6 +1796,7 @@ static int run_user_worker_image(struct cpu_accel_handle *handle,
 				 uint64_t worker_token,
 				 uint64_t mmio_token,
 				 bool mmio_fault,
+					bool admission_failure,
 				 const struct cpu_accel_user_pipeline_spec *pipeline)
 {
 	struct cpu_accel_user_context *context;
@@ -2090,7 +2092,8 @@ static int run_user_worker_image(struct cpu_accel_handle *handle,
 			.cpu = config->cpu,
 			.user_entry_ip = config->user_entry_ip,
 			.user_stack_top = config->user_stack_top,
-			.user_stack_bytes = config->user_stack_bytes,
+			.user_stack_bytes = admission_failure ? 0 :
+				config->user_stack_bytes,
 			.user_image_start = config->user_image_start,
 			.user_image_bytes = config->user_image_bytes,
 			.user_arg = config->user_arg,
@@ -2187,12 +2190,12 @@ static int run_user_worker(int argc, char **argv)
 	}
 	return run_user_worker_image(&handle, &config, reclaim_file,
 				     values[6], values[7], values[8], 0,
-				     0, false, NULL);
+				     0, false, false, NULL);
 }
 
 static int run_smp_user_worker(int argc, char **argv)
 {
-		enum { SMP_WORKER_VALUE_COUNT = 25 };
+	enum { SMP_WORKER_VALUE_COUNT = 26 };
 	struct cpu_accel_config config = {};
 	struct cpu_accel_handle handle;
 	struct cpu_accel_user_pipeline_spec pipeline = {};
@@ -2223,6 +2226,7 @@ static int run_smp_user_worker(int argc, char **argv)
 		    (values[14] > SIZE_MAX || values[19] > SIZE_MAX) ||
 		    values[22] > CPU_ACCEL_MAX_DURATION_NS / 1000000ULL ||
 		    values[24] > 1 ||
+		    values[25] > 1 ||
 	    strcmp(reclaim_file, "-")) {
 		fprintf(stderr, "out-of-range internal SMP user-worker argument\n");
 		return 2;
@@ -2266,13 +2270,13 @@ static int run_smp_user_worker(int argc, char **argv)
 			.present = output_present,
 		};
 	}
-	if ((values[23] || values[24]) &&
+	if ((values[23] || values[24] || values[25]) &&
 	    values[2] != CPU_ACCEL_WORKLOAD_USER_OSLAT) {
 		fprintf(stderr, "MMIO access requires user-oslat\n");
 		return 2;
 	}
-	if (values[24] && !values[23]) {
-		fprintf(stderr, "MMIO fault requires an MMIO mapping\n");
+	if ((values[24] || values[25]) && !values[23]) {
+		fprintf(stderr, "MMIO fault or admission failure requires an MMIO mapping\n");
 		return 2;
 	}
 
@@ -2310,6 +2314,7 @@ static int run_smp_user_worker(int argc, char **argv)
 				     values[7], values[8], values[9], values[6],
 				     values[23],
 				     values[24] != 0,
+				     values[25] != 0,
 				     values[2] == CPU_ACCEL_WORKLOAD_USER_PIPELINE ?
 				     &pipeline : NULL);
 }
@@ -2949,6 +2954,7 @@ static int run_smp_user_workload(const struct cpu_accel_config *requested,
 				 unsigned int cpu_count,
 				 unsigned int fail_worker,
 				 unsigned int mmio_fault_worker,
+				 unsigned int admission_fail_worker,
 				 uint64_t queue_capacity,
 				 uint64_t join_delay_ms,
 				 bool mock_device,
@@ -3000,6 +3006,7 @@ static int run_smp_user_workload(const struct cpu_accel_config *requested,
 		requested->workload == CPU_ACCEL_WORKLOAD_USER_OSLAT;
 	bool expected_failure = fail_worker != UINT_MAX;
 	bool mmio_fault = mmio_fault_worker != UINT_MAX;
+	bool admission_failure = admission_fail_worker != UINT_MAX;
 	int ret = 1;
 
 	if (cpu_accel_open(&handle) < 0) {
@@ -3192,7 +3199,7 @@ static int run_smp_user_workload(const struct cpu_accel_config *requested,
 	domain_started = true;
 
 	for (unsigned int index = 0; index < cpu_count; index++) {
-		char arguments[25][24];
+		char arguments[26][24];
 		char *const worker_argv[] = {
 			"/proc/self/exe", "--cpu-accel-smp-user-worker",
 			arguments[0], arguments[1], arguments[2], arguments[3],
@@ -3201,7 +3208,8 @@ static int run_smp_user_workload(const struct cpu_accel_config *requested,
 			arguments[12], arguments[13], arguments[14], arguments[15],
 			arguments[16], arguments[17], arguments[18], arguments[19],
 			arguments[20], arguments[21], arguments[22],
-			arguments[23], arguments[24], "-", NULL,
+			arguments[23], arguments[24], arguments[25],
+			"-", NULL,
 		};
 		int fd_flags = fcntl(handle.fd, F_GETFD);
 		bool pipeline = requested->workload ==
@@ -3260,6 +3268,9 @@ static int run_smp_user_workload(const struct cpu_accel_config *requested,
 			 (unsigned long long)mmio_tokens[index]);
 		snprintf(arguments[24], sizeof(arguments[24]), "%u",
 			 mmio_fault && index == mmio_fault_worker ? 1U : 0U);
+		snprintf(arguments[25], sizeof(arguments[25]), "%u",
+			 admission_failure && index == admission_fail_worker ?
+			 1U : 0U);
 
 		children[index] = fork();
 		if (children[index] < 0) {
@@ -3290,14 +3301,14 @@ static int run_smp_user_workload(const struct cpu_accel_config *requested,
 			perror("get SMP accelerator status");
 			goto out_stop;
 		}
-		if (mmio_fault &&
+		if ((mmio_fault || admission_failure) &&
 		    (domain_status.state == CPU_ACCEL_STATE_ERROR ||
 		     domain_status.terminal_workers == cpu_count))
 			break;
-		if (!mmio_fault &&
+		if (!mmio_fault && !admission_failure &&
 		    domain_status.state == CPU_ACCEL_STATE_RUNNING)
 			break;
-		if (!mmio_fault &&
+		if (!mmio_fault && !admission_failure &&
 		    domain_status.state == CPU_ACCEL_STATE_ERROR) {
 			errno = EIO;
 			perror("SMP accelerator domain failed to start");
@@ -3311,7 +3322,7 @@ static int run_smp_user_workload(const struct cpu_accel_config *requested,
 		nanosleep(&poll_delay, NULL);
 	}
 
-	if (mock_device && !mmio_fault) {
+	if (mock_device && !mmio_fault && !admission_failure) {
 		active_dma_map = dma_map;
 		active_dma_map.mapping_id = 0;
 		active_dma_map.iova += page_size;
@@ -3365,7 +3376,7 @@ static int run_smp_user_workload(const struct cpu_accel_config *requested,
 		       device_status.mmio_mapping_count);
 	}
 
-	if (!mmio_fault) {
+	if (!mmio_fault && !admission_failure) {
 		if (expected_failure) {
 			worker_escape =
 				(struct cpu_accel_domain_worker_escape){
@@ -3380,23 +3391,23 @@ static int run_smp_user_workload(const struct cpu_accel_config *requested,
 				perror("stop SMP accelerator domain");
 				goto out_stop;
 			}
-	} else if (requested->workload == CPU_ACCEL_WORKLOAD_USER_PIPELINE) {
-		deadline = (uint64_t)time(NULL) +
-			requested->duration_ns / 1000000000ULL + 10;
-		for (;;) {
-			if (cpu_accel_domain_status(&handle, &domain_status) < 0) {
-				perror("wait for SMP pipeline workers");
-				goto out_stop;
-			}
-			if (domain_status.terminal_workers == cpu_count ||
-			    domain_status.state == CPU_ACCEL_STATE_ERROR)
-				break;
-			if ((uint64_t)time(NULL) >= deadline) {
-				errno = ETIMEDOUT;
-				perror("wait for SMP pipeline workers");
-				goto out_stop;
-			}
-			nanosleep(&poll_delay, NULL);
+		} else if (requested->workload == CPU_ACCEL_WORKLOAD_USER_PIPELINE) {
+			deadline = (uint64_t)time(NULL) +
+				requested->duration_ns / 1000000000ULL + 10;
+			for (;;) {
+				if (cpu_accel_domain_status(&handle, &domain_status) < 0) {
+					perror("wait for SMP pipeline workers");
+					goto out_stop;
+				}
+				if (domain_status.terminal_workers == cpu_count ||
+				    domain_status.state == CPU_ACCEL_STATE_ERROR)
+					break;
+				if ((uint64_t)time(NULL) >= deadline) {
+					errno = ETIMEDOUT;
+					perror("wait for SMP pipeline workers");
+					goto out_stop;
+				}
+				nanosleep(&poll_delay, NULL);
 		}
 	} else {
 		run_delay.tv_sec = requested->duration_ns / 1000000000ULL;
@@ -3436,8 +3447,16 @@ static int run_smp_user_workload(const struct cpu_accel_config *requested,
 
 		child_failed = waitpid(children[index], &status, 0) !=
 			children[index];
-		if (!child_failed && mmio_fault &&
-		    index == mmio_fault_worker)
+		if (!child_failed && admission_failure &&
+		    index == admission_fail_worker)
+			child_failed = !WIFEXITED(status) ||
+				WEXITSTATUS(status) != 126;
+		else if (!child_failed && admission_failure)
+			child_failed = !WIFEXITED(status) ||
+				(WEXITSTATUS(status) != 0 &&
+				 WEXITSTATUS(status) != 126);
+		else if (!child_failed && mmio_fault &&
+			 index == mmio_fault_worker)
 			child_failed = !WIFSIGNALED(status) ||
 				WTERMSIG(status) != SIGSEGV;
 		else if (!child_failed)
@@ -3474,7 +3493,7 @@ static int run_smp_user_workload(const struct cpu_accel_config *requested,
 			fprintf(stderr, "SMP mock device did not clean up\n");
 			ret = 1;
 		}
-		if (mmio_fault) {
+		if (mmio_fault || admission_failure) {
 			printf("final_mock_device state=%u dma_mapping_count=%u\n",
 			       device_status.state,
 			       device_status.dma_mapping_count);
@@ -3493,6 +3512,19 @@ static int run_smp_user_workload(const struct cpu_accel_config *requested,
 			   domain_status.result != -ESRCH ||
 			   handle.shared->mode != CPU_ACCEL_MODE_LINUX))
 		ret = 1;
+	if (admission_failure &&
+	    (domain_status.state != CPU_ACCEL_STATE_ERROR ||
+	     domain_status.result != -EINVAL ||
+	     domain_status.terminal_workers != cpu_count ||
+	     handle.shared->mode != CPU_ACCEL_MODE_LINUX ||
+	     domain_status.worker_states[admission_fail_worker] !=
+	     CPU_ACCEL_STATE_ERROR ||
+	     domain_status.worker_results[admission_fail_worker] != -EINVAL))
+		ret = 1;
+	if (admission_failure)
+		printf("admission_worker=%u state=%u result=%d terminal=%u\n",
+		       admission_fail_worker, domain_status.state,
+		       domain_status.result, domain_status.terminal_workers);
 	if (mmio_fault)
 		printf("mmio_fault_worker=%u domain_state=%u domain_result=%d\n",
 		       mmio_fault_worker, domain_status.state,
@@ -3585,6 +3617,25 @@ out_domain:
 				    domain_status.worker_states[index],
 				    domain_status.worker_results[index],
 				    shared, region, requested->work_bytes);
+		if (admission_failure &&
+		    index == admission_fail_worker) {
+			if (domain_status.worker_states[index] !=
+			    CPU_ACCEL_STATE_ERROR ||
+			    domain_status.worker_results[index] != -EINVAL ||
+			    shared->mode != CPU_ACCEL_MODE_LINUX ||
+			    shared->user_escape_count)
+				ret = 1;
+		} else if (admission_failure &&
+			   (shared->mode != CPU_ACCEL_MODE_LINUX ||
+			    ((domain_status.worker_states[index] !=
+			      CPU_ACCEL_STATE_COMPLETE ||
+			      domain_status.worker_results[index]) &&
+			     (domain_status.worker_states[index] !=
+			      CPU_ACCEL_STATE_ERROR ||
+			      domain_status.worker_results[index] !=
+			      -ECANCELED)))) {
+			ret = 1;
+		}
 		if (mmio_fault) {
 			printf("worker=%u mmio_test_valid=%llu\n",
 			       index,
@@ -3595,7 +3646,7 @@ out_domain:
 		}
 		if (mock_device &&
 		    requested->workload == CPU_ACCEL_WORKLOAD_USER_OSLAT &&
-		    !expected_failure &&
+			    !expected_failure && !admission_failure &&
 		    (region->mmio_test_valid != 1 ||
 		     region->mmio_store_value != 0x1234567890abcdefULL ||
 		     region->mmio_load_value !=
@@ -3645,18 +3696,19 @@ out_domain:
 				   shared->user_escape_count) {
 				ret = 1;
 			}
-		} else if (domain_status.worker_states[index] !=
-			   CPU_ACCEL_STATE_COMPLETE ||
-			   domain_status.worker_results[index] ||
-			   !region->samples_produced ||
-			   region->completion_sequence != 1 ||
-			   shared->context_switches ||
-			   shared->migration_detected ||
-			   shared->user_escape_count) {
+		} else if (!admission_failure &&
+			   (domain_status.worker_states[index] !=
+			    CPU_ACCEL_STATE_COMPLETE ||
+			    domain_status.worker_results[index] ||
+			    !region->samples_produced ||
+			    region->completion_sequence != 1 ||
+			    shared->context_switches ||
+			    shared->migration_detected ||
+			    shared->user_escape_count)) {
 			ret = 1;
 		}
 	}
-	if ((!expected_failure && !mmio_fault &&
+	if ((!expected_failure && !mmio_fault && !admission_failure &&
 	     !mock_device_fail_unmap &&
 	     domain_status.state != CPU_ACCEL_STATE_COMPLETE) ||
 	    handle.shared->mode != CPU_ACCEL_MODE_LINUX)
@@ -3756,6 +3808,7 @@ static int run_workload(const char *program, int argc, char **argv)
 	unsigned int smp_cpu_count = 0;
 	unsigned int smp_fail_worker = UINT_MAX;
 	unsigned int smp_mmio_fault_worker = UINT_MAX;
+	unsigned int smp_admission_fail_worker = UINT_MAX;
 	uint64_t smp_join_delay_ms = 0;
 	unsigned int timeout_ms;
 	bool cpu_selected = false;
@@ -3807,6 +3860,16 @@ static int run_workload(const char *program, int argc, char **argv)
 				return 2;
 			}
 			smp_mmio_fault_worker = value;
+		} else if (!strcmp(argv[index], "--smp-admission-fail-worker") &&
+			   index + 1 < argc) {
+			if (parse_u64(argv[++index], &value) ||
+			    value >= CPU_ACCEL_MAX_WORKERS) {
+				fprintf(stderr,
+					"%s: invalid SMP admission failure worker\n",
+					program);
+				return 2;
+			}
+			smp_admission_fail_worker = value;
 		} else if (!strcmp(argv[index], "--smp-join-delay-ms") &&
 			   index + 1 < argc) {
 			if (parse_u64(argv[++index], &value) ||
@@ -3952,10 +4015,22 @@ static int run_workload(const char *program, int argc, char **argv)
 				program);
 			return 2;
 		}
+		if (smp_admission_fail_worker != UINT_MAX &&
+		    (!mock_device || mock_device_fail_unmap ||
+		     smp_fail_worker != UINT_MAX || smp_mmio_fault_worker != UINT_MAX ||
+		     config.workload != CPU_ACCEL_WORKLOAD_USER_OSLAT ||
+		     smp_cpu_count < 2 ||
+		     smp_admission_fail_worker >= smp_cpu_count)) {
+			fprintf(stderr,
+				"%s: --smp-admission-fail-worker requires a multi-CPU user-oslat mock-MMIO domain\n",
+				program);
+			return 2;
+		}
 		return run_smp_user_workload(&config, smp_cpus,
 					     smp_cpu_count,
 					     smp_fail_worker,
 					     smp_mmio_fault_worker,
+					     smp_admission_fail_worker,
 					     queue_capacity,
 					     smp_join_delay_ms,
 					     mock_device,

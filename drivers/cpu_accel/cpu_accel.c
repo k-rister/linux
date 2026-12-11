@@ -5146,6 +5146,7 @@ static int cpu_accel_domain_abort_user_locked(
 	failed->lifecycle_ret = result;
 	failed->lifecycle_final_state = CPU_ACCEL_STATE_ERROR;
 	cpu_accel_worker_state_write(failed, CPU_ACCEL_STATE_ERROR);
+	WRITE_ONCE(failed->shared->mode, CPU_ACCEL_MODE_RECOVERY);
 
 	for (index = 0; index < dev->domain_config.cpu_count; index++) {
 		struct cpu_accel_worker *worker = dev->workers[index];
@@ -5161,6 +5162,8 @@ static int cpu_accel_domain_abort_user_locked(
 			worker->lifecycle_final_state = CPU_ACCEL_STATE_ERROR;
 			cpu_accel_worker_state_write(worker,
 						     CPU_ACCEL_STATE_ERROR);
+			WRITE_ONCE(worker->shared->mode,
+				   CPU_ACCEL_MODE_RECOVERY);
 			complete(&worker->lifecycle_done);
 		}
 	}
@@ -5181,6 +5184,12 @@ static int cpu_accel_domain_abort_user_locked(
 	}
 
 	mutex_lock(&dev->lock);
+	for (index = 0; index < dev->domain_config.cpu_count; index++) {
+		struct cpu_accel_worker *worker = dev->workers[index];
+
+		if (!worker->user_image.active)
+			WRITE_ONCE(worker->shared->mode, CPU_ACCEL_MODE_LINUX);
+	}
 	cpu_accel_user_image_release(failed);
 	cpu_accel_region_finish(failed, true);
 	cpu_accel_domain_release_resources(dev);

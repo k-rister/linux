@@ -564,6 +564,14 @@ static unsigned int cpu_accel_mock_provider_dma_busy_delay_ms;
 static bool cpu_accel_mock_provider_dma_busy;
 static u64 cpu_accel_mock_provider_dma_busy_count;
 static u64 cpu_accel_mock_provider_quiesce_sequence;
+static bool cpu_accel_mock_provider_recovery;
+static u32 cpu_accel_mock_provider_recovery_order;
+
+#define CPU_ACCEL_MOCK_RECOVERY_ORDER_MASK_IRQ		0x1U
+#define CPU_ACCEL_MOCK_RECOVERY_ORDER_BEGIN		0x2U
+#define CPU_ACCEL_MOCK_RECOVERY_ORDER_RESET		0x4U
+#define CPU_ACCEL_MOCK_RECOVERY_ORDER_UNMAP_DMA		0x8U
+#define CPU_ACCEL_MOCK_RECOVERY_ORDER_UNMAP_MMIO_BASE	0x10U
 
 module_param_named(max_region_bytes, cpu_accel_max_region_bytes, ullong, 0644);
 MODULE_PARM_DESC(max_region_bytes, "Maximum bytes per cpu-accel region");
@@ -609,6 +617,10 @@ module_param_named(mock_provider_quiesce_sequence,
 		   cpu_accel_mock_provider_quiesce_sequence, ullong, 0444);
 MODULE_PARM_DESC(mock_provider_quiesce_sequence,
 		 "test-only mock-provider quiesce and unmap sequence count");
+module_param_named(mock_provider_recovery_order,
+		   cpu_accel_mock_provider_recovery_order, uint, 0444);
+MODULE_PARM_DESC(mock_provider_recovery_order,
+		 "test-only mock-provider forced-recovery operation mask");
 
 static void cpu_accel_worker_state_write(struct cpu_accel_worker *worker,
 					 u32 state);
@@ -1793,6 +1805,10 @@ static int cpu_accel_mock_unmap_dma(struct cpu_accel_device *dev,
 	if (READ_ONCE(cpu_accel_mock_provider_dma_busy))
 		return -EBUSY;
 	cpu_accel_mock_provider_quiesce_sequence++;
+	if (READ_ONCE(cpu_accel_mock_provider_recovery))
+		WRITE_ONCE(cpu_accel_mock_provider_recovery_order,
+			   cpu_accel_mock_provider_recovery_order |
+			   CPU_ACCEL_MOCK_RECOVERY_ORDER_UNMAP_DMA);
 	return 0;
 }
 
@@ -1832,6 +1848,12 @@ static int cpu_accel_mock_unmap_mmio(struct cpu_accel_device *dev,
 		mapping->provider_private = NULL;
 	}
 	cpu_accel_mock_provider_quiesce_sequence++;
+	if (READ_ONCE(cpu_accel_mock_provider_recovery) &&
+	    mapping->worker_index < CPU_ACCEL_MAX_WORKERS)
+		WRITE_ONCE(cpu_accel_mock_provider_recovery_order,
+			   cpu_accel_mock_provider_recovery_order |
+			   (CPU_ACCEL_MOCK_RECOVERY_ORDER_UNMAP_MMIO_BASE <<
+			    mapping->worker_index));
 	return 0;
 }
 
@@ -1903,6 +1925,8 @@ static int cpu_accel_mock_release(struct cpu_accel_device *dev)
 	if (ret)
 		return ret;
 	WRITE_ONCE(cpu_accel_mock_provider_dma_busy, false);
+	WRITE_ONCE(cpu_accel_mock_provider_recovery, false);
+	WRITE_ONCE(cpu_accel_mock_provider_recovery_order, 0);
 	for (index = 0; index < ARRAY_SIZE(dev->device.mappings); index++) {
 		struct cpu_accel_device_mapping *mapping =
 			&dev->device.mappings[index];
@@ -1925,6 +1949,13 @@ static int cpu_accel_mock_mask_interrupts(struct cpu_accel_device *dev)
 	     dev->device.state == CPU_ACCEL_DEVICE_STATE_PREPARED) &&
 	    READ_ONCE(cpu_accel_mock_provider_dma_busy_delay_ms))
 		WRITE_ONCE(cpu_accel_mock_provider_dma_busy, true);
+	if (dev->device.state == CPU_ACCEL_DEVICE_STATE_ACTIVE &&
+	    READ_ONCE(cpu_accel_mock_provider_dma_busy_delay_ms)) {
+		WRITE_ONCE(cpu_accel_mock_provider_recovery, true);
+		WRITE_ONCE(cpu_accel_mock_provider_recovery_order,
+			   cpu_accel_mock_provider_recovery_order |
+			   CPU_ACCEL_MOCK_RECOVERY_ORDER_MASK_IRQ);
+	}
 	return 0;
 }
 
@@ -1936,6 +1967,7 @@ static int cpu_accel_mock_unmask_interrupts(struct cpu_accel_device *dev)
 
 static int cpu_accel_mock_begin_quiesce(struct cpu_accel_device *dev)
 {
+	u64 deadline;
 	unsigned int delay_ms;
 	int ret = cpu_accel_mock_fault("begin_quiesce");
 
@@ -1945,10 +1977,16 @@ static int cpu_accel_mock_begin_quiesce(struct cpu_accel_device *dev)
 	if (READ_ONCE(cpu_accel_mock_provider_dma_busy)) {
 		cpu_accel_mock_provider_dma_busy_count++;
 		delay_ms = cpu_accel_mock_provider_dma_busy_delay_ms;
-		msleep(delay_ms);
+		deadline = ktime_get_ns() + delay_ms * NSEC_PER_MSEC;
+		while (ktime_before(ktime_get(), deadline))
+			cpu_relax();
 		WRITE_ONCE(cpu_accel_mock_provider_dma_busy, false);
 	}
 	cpu_accel_mock_provider_quiesce_sequence++;
+	if (READ_ONCE(cpu_accel_mock_provider_recovery))
+		WRITE_ONCE(cpu_accel_mock_provider_recovery_order,
+			   cpu_accel_mock_provider_recovery_order |
+			   CPU_ACCEL_MOCK_RECOVERY_ORDER_BEGIN);
 	return 0;
 }
 
@@ -1967,8 +2005,16 @@ static int cpu_accel_mock_end_quiesce(struct cpu_accel_device *dev)
 
 static int cpu_accel_mock_reset(struct cpu_accel_device *dev)
 {
+	int ret = cpu_accel_mock_fault("reset");
+
 	(void)dev;
-	return cpu_accel_mock_fault("reset");
+	if (ret)
+		return ret;
+	if (READ_ONCE(cpu_accel_mock_provider_recovery))
+		WRITE_ONCE(cpu_accel_mock_provider_recovery_order,
+			   cpu_accel_mock_provider_recovery_order |
+			   CPU_ACCEL_MOCK_RECOVERY_ORDER_RESET);
+	return 0;
 }
 
 static const struct cpu_accel_provider_ops cpu_accel_mock_provider_ops = {

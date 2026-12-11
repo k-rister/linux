@@ -613,6 +613,59 @@ control-plane model. It does not perform real DMA, claim a physical dataplane,
 or remove the remaining forced-recovery, provider-failure, and physical-device
 validation gates.
 
+## Synthetic forced-recovery follow-up
+
+The mock provider adds a test-only forced-recovery operation record. When the
+provider masks interrupts on an active device while a synthetic busy interval
+is armed, it enters recovery mode. Successful provider operations then record
+their order in `mock_provider_recovery_order`: interrupt mask, begin quiesce,
+reset, DMA unmap, and one MMIO-unmap bit per worker. Release clears recovery
+mode and the operation record.
+
+In the focused two-worker `user-oslat` mode, the combination of a nonzero
+`--mock-device-dma-busy-delay-ms` and a valid `--smp-fail-worker` selects the
+forced-recovery case. Worker escape is the forced fault. The device begins
+with one DMA mapping and one MMIO mapping per worker. Recovery must produce
+one synthetic busy interval, four successful sequence operations, and operation
+mask `0x3f`: begin quiesce, reset, one DMA unmap, and two MMIO unmaps. Unlike
+normal quiesce, the failed path does not call `end_quiesce`. The tool prints
+the final domain, worker, device, and operation state and restores the busy
+delay to zero on every exit path.
+
+The synthetic busy interval waits with preemption-safe `cpu_relax()` pacing
+rather than calling `msleep()`. The latter attempted to schedule from the
+non-scheduling user-exit path and produced a kernel warning during development.
+The busy wait keeps the mock state bounded without invoking the Linux
+scheduler during forced recovery.
+
+| Forced-recovery artifact | SHA-256 |
+|---|---|
+| `cpu_accel.ko` | `a229ebb198b25fcc8a6c949ae5d8a1cecd1fb694488687681c9be8c86ebc530e` |
+| `test-uapi-contract` | `b391e1e9a10d4357fc7b6c1d1f165aa6b8c52282183b36799e9b6eeef99cfb93` |
+| `test-uapi-lifecycle` | `359ca143be8fb86ed645df33f92e4c407ad190b6c6cbf3bb1f8f016e3b4fff11` |
+| `cpu-accel-testctl` | `33c375133c90b396b42bc1c397c3901f41c00ab7f9a1676504cb4faa32e53dae` |
+
+| Forced-recovery gate | Result |
+|---|---|
+| Focused userspace tool builds | Pass |
+| Simon-config `cpu_accel.ko` build and insertion | Pass with the seven expected VFIO/IOMMUFD modpost warnings at `2026-12-11T21:44:30Z` |
+| ABI contract | Pass at `2026-12-11T21:57:36Z` |
+| Lifecycle suite | Pass with target CPU 4 and explicit cooperative stop at `2026-12-11T21:57:36Z` |
+| Focused forced recovery | Pass with `busy_count=1`, `sequence=4`, `order=0x3f`, domain `ESCAPED`, result zero, and two terminal workers at `2026-12-11T21:57:37Z` |
+| Worker and manager restoration | Pass with failed worker recovery state succeeded, both workers in Linux mode, and manager in Linux mode |
+| Device cleanup | Pass with attached state, zero DMA mappings, zero MMIO mappings, and zero result |
+| Normal two-worker mock regression | Pass after the focused recovery run at `2026-12-11T21:57:38Z` |
+| Module and parameter residue | Pass with empty `mock_provider_fail_op`, busy delay 0, recovery order 0, route CPU `-1`, and active-event trigger 0 |
+| Dmesg residue | Pass with `cpu_accel` count 9 before and after; delta zero |
+
+Remote evidence is retained in
+`/root/accel-phase11-vfio-r3-7.3.0-accel-phase11-vfio-3/life03-recovery-r1/`.
+`P11-LIFE-03` is closed for this synthetic mock-provider forced-recovery
+control-plane ordering model. Worker escape supplies the forced fault, and the
+25 ms synthetic busy interval is not a hardware timeout. It does not perform
+real DMA, exercise physical BARs or physical interrupts, close `P11-FAULT-01`
+device-timeout behavior, or claim Phase 11 completion.
+
 ## Evidence
 
 Canonical remote evidence is retained under `/root/accel-phase11`:

@@ -332,9 +332,15 @@ synthetic vector-affinity admission and synthetic active events, `P11-LIFE-01`
 for a deterministic worker-admission rollback after mock-device activation
 with one live DMA mapping and one live MMIO mapping per worker, and
 `P11-LIFE-02` for normal control-plane quiesce before unmap with synthetic
-mock-provider DMA-busy state. Physical interrupt routing and masking policy,
-real event delivery, the remaining lifecycle and provider-failure gates, and
-all physical-device gates remain open.
+mock-provider DMA-busy state. `P11-LIFE-03` is also closed for synthetic
+forced-recovery control-plane ordering: a worker escape while the mock device
+is synthetically busy leads to interrupt masking, begin quiesce, reset, DMA
+unmap, per-worker MMIO unmap, terminal `ESCAPED` state, Linux-mode workers,
+and an attached device with zero mappings. Worker escape supplies the fault;
+the bounded synthetic busy interval is not a hardware timeout. Physical
+interrupt routing and masking policy, real event delivery, the remaining
+lifecycle and provider-failure gates, and all physical-device gates remain
+open.
 
 ## Implementation order
 

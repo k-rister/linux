@@ -492,7 +492,7 @@ static void test_device_domain_lifecycle(unsigned int cpu)
 		.cpu_count = 1,
 		.flags = CPU_ACCEL_FLAG_IRQS_OFF,
 		.workload = CPU_ACCEL_WORKLOAD_TIMESTAMP,
-		.duration_ns = 100000000,
+		.duration_ns = 5000000000ULL,
 		.period_ns = 1000000,
 		.cpus = { cpu },
 	};
@@ -559,8 +559,10 @@ static void test_device_domain_lifecycle(unsigned int cpu)
 		exit(1);
 	}
 
+	if (cpu_accel_stop(&handle) < 0 && errno != EALREADY)
+		fail("stop device domain lifecycle test");
 	wait_for_domain_terminal(&handle, &domain_status);
-	if (domain_status.state != CPU_ACCEL_STATE_COMPLETE ||
+	if (domain_status.state != CPU_ACCEL_STATE_STOPPED ||
 	    domain_status.result) {
 		fprintf(stderr, "device domain lifecycle test failed\n");
 		exit(1);
@@ -616,10 +618,9 @@ static void test_device_mmio_unmap_failure(unsigned int cpu)
 	mmio_map.worker_index = 0;
 	if (ioctl(handle.fd, CPU_ACCEL_IOC_DEVICE_MMIO_MAP, &mmio_map) < 0)
 		fail("map device MMIO unmap failure test region");
+	set_mock_provider_fail_op("unmap_mmio");
 	if (cpu_accel_domain_start(&handle) < 0)
 		fail("start device MMIO unmap failure test");
-
-	set_mock_provider_fail_op("unmap_mmio");
 	wait_for_domain_terminal(&handle, &domain_status);
 	set_mock_provider_fail_op(NULL);
 	if (domain_status.state != CPU_ACCEL_STATE_ERROR ||

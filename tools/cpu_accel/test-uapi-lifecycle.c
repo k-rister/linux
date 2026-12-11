@@ -100,6 +100,62 @@ static void set_mock_provider_route_irq_cpu(int cpu)
 	}
 }
 
+static void set_mock_provider_signal_active_event(int request)
+{
+	const char *path =
+		"/sys/module/cpu_accel/parameters/mock_provider_signal_active_event";
+	FILE *parameter = fopen(path, "w");
+	int write_result;
+	int close_result;
+
+	if (!parameter)
+		fail("set mock provider active device event");
+	write_result = fprintf(parameter, "%d\n", request);
+	close_result = fclose(parameter);
+	if (write_result < 0 || close_result) {
+		errno = errno ? errno : EIO;
+		fail("set mock provider active device event");
+	}
+}
+
+static unsigned long long read_mock_provider_event_count(void)
+{
+	const char *path =
+		"/sys/module/cpu_accel/parameters/mock_provider_event_count";
+	FILE *parameter = fopen(path, "r");
+	unsigned long long count;
+
+	if (!parameter)
+		fail("read mock provider device event count");
+	if (fscanf(parameter, "%llu", &count) != 1) {
+		fclose(parameter);
+		errno = EIO;
+		fail("read mock provider device event count");
+	}
+	if (fclose(parameter))
+		fail("close mock provider device event count");
+	return count;
+}
+
+static int read_mock_provider_event_cpu(void)
+{
+	const char *path =
+		"/sys/module/cpu_accel/parameters/mock_provider_event_cpu";
+	FILE *parameter = fopen(path, "r");
+	int cpu;
+
+	if (!parameter)
+		fail("read mock provider device event CPU");
+	if (fscanf(parameter, "%d", &cpu) != 1) {
+		fclose(parameter);
+		errno = EIO;
+		fail("read mock provider device event CPU");
+	}
+	if (fclose(parameter))
+		fail("close mock provider device event CPU");
+	return cpu;
+}
+
 static unsigned int test_target_cpu(void)
 {
 	cpu_set_t allowed;
@@ -717,6 +773,119 @@ static void test_device_interrupt_route_failure(unsigned int cpu)
 	cpu_accel_close(&handle);
 }
 
+static void test_device_active_event(unsigned int cpu)
+{
+	struct cpu_accel_domain_config config = {
+		.cpu_count = 1,
+		.flags = CPU_ACCEL_FLAG_IRQS_OFF |
+			 CPU_ACCEL_FLAG_PERSISTENT,
+		.workload = CPU_ACCEL_WORKLOAD_TIMESTAMP,
+		.duration_ns = 5000000000ULL,
+		.period_ns = 1000000,
+		.cpus = { cpu },
+	};
+	struct cpu_accel_device_attach attach = {
+		.iommufd = -1,
+		.device_fd = -1,
+		.provider = CPU_ACCEL_DEVICE_PROVIDER_MOCK,
+	};
+	struct cpu_accel_device_status status = {};
+	struct cpu_accel_domain_status domain_status = {};
+	struct cpu_accel_handle handle;
+	unsigned long long event_count_before;
+	unsigned long long event_count_after;
+	int event_cpu;
+
+	if (cpu_accel_open(&handle) < 0)
+		fail("open device active-event test");
+	if (cpu_accel_domain_config(&handle, &config) < 0)
+		fail("configure device active-event test");
+	if (!cpu_accel_worker_mmap(&handle, config.mmap_tokens[0]))
+		fail("map device active-event worker telemetry");
+	if (ioctl(handle.fd, CPU_ACCEL_IOC_DEVICE_ATTACH, &attach) < 0)
+		fail("attach device active-event test device");
+
+	event_count_before = read_mock_provider_event_count();
+	set_mock_provider_signal_active_event(1);
+	status.device_epoch = attach.device_epoch;
+	errno = 0;
+	expect_ioctl_failure("signal inactive device event",
+			     ioctl(handle.fd, CPU_ACCEL_IOC_DEVICE_STATUS,
+				   &status), EBUSY);
+	if (read_mock_provider_event_count() != event_count_before) {
+		fprintf(stderr, "inactive device event was counted\n");
+		exit(1);
+	}
+
+	if (cpu_accel_domain_start(&handle) < 0)
+		fail("start device active-event test");
+	status.device_epoch = attach.device_epoch;
+	if (ioctl(handle.fd, CPU_ACCEL_IOC_DEVICE_STATUS, &status) < 0)
+		fail("get active device event status");
+	if (status.state != CPU_ACCEL_DEVICE_STATE_ACTIVE) {
+		fprintf(stderr, "device active-event test is not active\n");
+		exit(1);
+	}
+
+	event_count_before = read_mock_provider_event_count();
+	set_mock_provider_signal_active_event(1);
+	status.device_epoch = attach.device_epoch;
+	if (ioctl(handle.fd, CPU_ACCEL_IOC_DEVICE_STATUS, &status) < 0)
+		fail("signal active device event");
+	event_count_after = read_mock_provider_event_count();
+	event_cpu = read_mock_provider_event_cpu();
+	if (status.state != CPU_ACCEL_DEVICE_STATE_ACTIVE ||
+	    event_count_after != event_count_before + 1 ||
+	    event_cpu == (int)cpu || event_cpu < 0) {
+		fprintf(stderr,
+			"active device event failed with state %u count delta %llu CPU %d\n",
+			status.state,
+			event_count_after - event_count_before,
+			event_cpu);
+		exit(1);
+	}
+
+	if (cpu_accel_stop(&handle) < 0 && errno != EALREADY)
+		fail("stop device active-event test");
+	wait_for_domain_terminal(&handle, &domain_status);
+	if (!terminal_state(domain_status.state) || domain_status.result ||
+	    handle.shared->mode != CPU_ACCEL_MODE_LINUX) {
+		fprintf(stderr,
+			"device active-event domain failed with state %u result %d mode %u\n",
+			domain_status.state, domain_status.result,
+			handle.shared->mode);
+		exit(1);
+	}
+	if (handle.worker_shared->irq_count ||
+	    handle.worker_shared->arch_irq_count ||
+	    !handle.worker_shared->arch_counters_valid) {
+		fprintf(stderr,
+			"device active-event owner saw irq %llu arch irq %llu valid %u\n",
+			(unsigned long long)handle.worker_shared->irq_count,
+			(unsigned long long)handle.worker_shared->arch_irq_count,
+			handle.worker_shared->arch_counters_valid);
+		exit(1);
+	}
+
+	status.device_epoch = attach.device_epoch;
+	if (ioctl(handle.fd, CPU_ACCEL_IOC_DEVICE_STATUS, &status) < 0)
+		fail("get stopped device active-event status");
+	if (status.state != CPU_ACCEL_DEVICE_STATE_ATTACHED ||
+	    status.dma_mapping_count || status.mmio_mapping_count ||
+	    status.result) {
+		fprintf(stderr,
+			"device active-event cleanup left state %u mappings %u/%u result %d\n",
+			status.state, status.dma_mapping_count,
+			status.mmio_mapping_count, status.result);
+		exit(1);
+	}
+	if (cpu_accel_exit(&handle) < 0)
+		fail("exit device active-event test");
+	if (cpu_accel_reset(&handle) < 0)
+		fail("reset device active-event test");
+	cpu_accel_close(&handle);
+}
+
 static void test_device_terminal_failure(unsigned int cpu,
 					 const char *operation)
 {
@@ -1102,6 +1271,7 @@ int main(int argc, char **argv)
 	test_device_domain_lifecycle(cpu);
 	test_device_mmio_unmap_failure(cpu);
 	test_device_interrupt_route_failure(cpu);
+	test_device_active_event(cpu);
 	test_device_activation_failure(cpu);
 	test_device_terminal_failure(cpu, "begin_quiesce");
 	test_device_terminal_failure(cpu, "end_quiesce");

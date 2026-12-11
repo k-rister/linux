@@ -409,6 +409,7 @@ struct cpu_accel_provider_ops {
 			 const struct cpu_accel_device_mapping *mapping,
 			 struct vm_area_struct *vma);
 	int (*validate_interrupt_affinity)(struct cpu_accel_device *dev);
+	int (*signal_event)(struct cpu_accel_device *dev);
 	int (*mask_interrupts)(struct cpu_accel_device *dev);
 	int (*unmask_interrupts)(struct cpu_accel_device *dev);
 	int (*begin_quiesce)(struct cpu_accel_device *dev);
@@ -555,6 +556,9 @@ static unsigned int cpu_accel_max_region_count = CPU_ACCEL_MAX_REGIONS;
 static unsigned int cpu_accel_domain_activation_fail_worker = UINT_MAX;
 static char *cpu_accel_mock_provider_fail_op;
 static int cpu_accel_mock_provider_route_irq_cpu = -1;
+static int cpu_accel_mock_provider_signal_active_event;
+static u64 cpu_accel_mock_provider_event_count;
+static int cpu_accel_mock_provider_event_cpu = -1;
 
 module_param_named(max_region_bytes, cpu_accel_max_region_bytes, ullong, 0644);
 MODULE_PARM_DESC(max_region_bytes, "Maximum bytes per cpu-accel region");
@@ -576,6 +580,18 @@ module_param_named(mock_provider_route_irq_cpu,
 		   cpu_accel_mock_provider_route_irq_cpu, int, 0644);
 MODULE_PARM_DESC(mock_provider_route_irq_cpu,
 		 "test-only synthetic vector CPU");
+module_param_named(mock_provider_signal_active_event,
+		   cpu_accel_mock_provider_signal_active_event, int, 0644);
+MODULE_PARM_DESC(mock_provider_signal_active_event,
+		 "request one test-only active device event");
+module_param_named(mock_provider_event_count,
+		   cpu_accel_mock_provider_event_count, ullong, 0444);
+MODULE_PARM_DESC(mock_provider_event_count,
+		 "test-only active device event count");
+module_param_named(mock_provider_event_cpu,
+		   cpu_accel_mock_provider_event_cpu, int, 0444);
+MODULE_PARM_DESC(mock_provider_event_cpu,
+		 "CPU that handled the last test-only device event");
 
 static void cpu_accel_worker_state_write(struct cpu_accel_worker *worker,
 					 u32 state);
@@ -1844,6 +1860,20 @@ static int cpu_accel_mock_validate_interrupt_affinity(struct cpu_accel_device *d
 	return 0;
 }
 
+static int cpu_accel_mock_signal_event(struct cpu_accel_device *dev)
+{
+	int ret = cpu_accel_mock_fault("signal_event");
+
+	if (ret)
+		return ret;
+	if (READ_ONCE(dev->device.state) != CPU_ACCEL_DEVICE_STATE_ACTIVE)
+		return -EBUSY;
+	cpu_accel_mock_provider_event_count++;
+	WRITE_ONCE(cpu_accel_mock_provider_event_cpu,
+		   raw_smp_processor_id());
+	return 0;
+}
+
 static int cpu_accel_mock_release(struct cpu_accel_device *dev)
 {
 	int ret = cpu_accel_mock_fault("release");
@@ -1904,6 +1934,7 @@ static const struct cpu_accel_provider_ops cpu_accel_mock_provider_ops = {
 	.mmap_mmio = cpu_accel_mock_mmap_mmio,
 	.validate_interrupt_affinity =
 		cpu_accel_mock_validate_interrupt_affinity,
+	.signal_event = cpu_accel_mock_signal_event,
 	.mask_interrupts = cpu_accel_mock_mask_interrupts,
 	.unmask_interrupts = cpu_accel_mock_unmask_interrupts,
 	.begin_quiesce = cpu_accel_mock_begin_quiesce,
@@ -2194,6 +2225,12 @@ static int cpu_accel_vfio_validate_interrupt_affinity(struct cpu_accel_device *d
 	return -EOPNOTSUPP;
 }
 
+static int cpu_accel_vfio_signal_event(struct cpu_accel_device *dev)
+{
+	(void)dev;
+	return -EOPNOTSUPP;
+}
+
 static int cpu_accel_vfio_unmask_interrupts(struct cpu_accel_device *dev)
 {
 	(void)dev;
@@ -2234,6 +2271,7 @@ static const struct cpu_accel_provider_ops cpu_accel_vfio_iommufd_provider_ops =
 	.unmap_mmio = cpu_accel_vfio_unmap_mmio,
 	.validate_interrupt_affinity =
 		cpu_accel_vfio_validate_interrupt_affinity,
+	.signal_event = cpu_accel_vfio_signal_event,
 	.mask_interrupts = cpu_accel_vfio_mask_interrupts,
 	.unmask_interrupts = cpu_accel_vfio_unmask_interrupts,
 	.begin_quiesce = cpu_accel_vfio_begin_quiesce,
@@ -2592,6 +2630,7 @@ static int cpu_accel_device_mapping_info(
 static int cpu_accel_device_status(struct cpu_accel_device *dev,
 				   struct cpu_accel_device_status *status)
 {
+	const struct cpu_accel_provider_ops *ops = dev->device.ops;
 	unsigned int dma_mappings = 0;
 	unsigned int mmio_mappings = 0;
 	unsigned int index;
@@ -2605,6 +2644,16 @@ static int cpu_accel_device_status(struct cpu_accel_device *dev,
 	for (index = 0; index < ARRAY_SIZE(status->reserved_words); index++) {
 		if (status->reserved_words[index])
 			return -EINVAL;
+	}
+	if (READ_ONCE(cpu_accel_mock_provider_signal_active_event)) {
+		WRITE_ONCE(cpu_accel_mock_provider_signal_active_event, 0);
+		if (dev->device.state != CPU_ACCEL_DEVICE_STATE_ACTIVE)
+			return -EBUSY;
+		if (!ops || !ops->signal_event)
+			return -EOPNOTSUPP;
+		ret = ops->signal_event(dev);
+		if (ret)
+			return ret;
 	}
 	for (index = 0; index < ARRAY_SIZE(dev->device.mappings); index++) {
 		const struct cpu_accel_device_mapping *mapping =

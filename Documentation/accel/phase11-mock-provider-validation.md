@@ -453,6 +453,53 @@ Remote evidence is retained in
 does not claim real physical IRQ routing, physical BAR access, real physical
 DMA, or an active real dataplane.
 
+## IRQ active-event follow-up
+
+The mock provider now has a deterministic active-event path. Writing one to
+`mock_provider_signal_active_event` requests a device event; device status
+consumes the request only while the device is `ACTIVE`, invokes the provider
+operation on the calling manager CPU, and exports the event count and last
+event CPU as read-only test parameters. An inactive request fails with `EBUSY`
+and is not counted. The VFIO/IOMMUFD provider returns `EOPNOTSUPP` because
+physical event handling is not implemented. This models a masked event
+observed by the control plane; it does not install an IRQ vector, raise a
+hardware interrupt, or execute an interrupt handler on an owned CPU.
+
+The lifecycle test uses a persistent one-CPU mock-device domain and maps worker
+telemetry before start. It rejects an inactive event, confirms one active event
+increments the mock count while the device remains `ACTIVE`, and requires the
+event CPU to differ from the owned CPU. After stop, the domain must terminate
+with result zero and return to Linux mode, the owner's `irq_count` and
+`arch_irq_count` must remain zero with valid architecture counters, and the
+device must return to attached state with zero mappings and zero result.
+
+| IRQ active-event artifact | SHA-256 |
+|---|---|
+| `cpu_accel.ko` | `f7d6fc21479c78ad23d10a1339161ee12596d5aab2c4f756de74db44a02b0bc4` |
+| `test-uapi-contract` | `b391e1e9a10d4357fc7b6c1d1f165aa6b8c52282183b36799e9b6eeef99cfb93` |
+| `test-uapi-lifecycle` | `1c38db06a9a9b6d957e1ae0316e9fd76775ee1e7b2e32030508fdd5d1b5b01fd` |
+| `cpu-accel-testctl` | `60b58a156df86e95e8abad1748def5f4f666c282668ae12de4ffbb903b33ccc6` |
+
+| IRQ active-event gate | Result |
+|---|---|
+| Focused userspace tool builds | Pass |
+| Simon-config `cpu_accel.ko` build and insertion | Pass |
+| `git diff --check` and strict checkpatch | Pass, 0 errors, 0 warnings, 0 checks |
+| Post-update `SPHINXDIRS=accel htmldocs` | Pass |
+| ABI contract | Pass, `ABI_STATUS=0` at `2026-12-11T01:42:22Z` |
+| Lifecycle active-event matrix | Pass, `LIFECYCLE_STATUS=0` at `2026-12-11T01:42:22Z` |
+| Two-worker mock-device MMIO regression | Pass, `TEST_STATUS=0` at `2026-12-11T01:42:24Z` |
+| Active event locality and counters | Pass with event count 1, event CPU 3, owned CPU 4, and owner `irq_count`/`arch_irq_count` both zero |
+| Device cleanup | Pass with attached state, zero DMA/MMIO mappings, and zero result |
+| Module and parameter residue | Pass with refcount 0, empty `mock_provider_fail_op`, route CPU `-1`, trigger 0, and event count 1 at `2026-12-11T01:42:32Z` |
+| Dmesg residue | Pass with `cpu_accel` count 9 before and after |
+
+Remote evidence is retained in
+`/root/accel-phase11-vfio-r3-7.3.0-accel-phase11-vfio-3/irq-active-event-r2/`.
+`P11-IRQ-02` is closed for the synthetic mock-provider active-event model.
+This does not claim real physical event delivery, real physical masking,
+physical BAR access, physical DMA, or an active real dataplane.
+
 ## Evidence
 
 Canonical remote evidence is retained under `/root/accel-phase11`:

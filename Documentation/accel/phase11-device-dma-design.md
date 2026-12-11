@@ -86,6 +86,7 @@ these operations:
 * map and unmap a fixed DMA extent;
 * validate and expose an MMIO BAR;
 * validate interrupt affinity before activation;
+* signal an event while active;
 * mask and, where supported, unmask device interrupts;
 * begin and end device quiesce;
 * request device reset;
@@ -100,8 +101,10 @@ vector CPU; it rejects that CPU at activation when the domain owns it. The
 ABI contract and lifecycle tests cover the control-plane operations, including
 a synthetic MMIO mapping token. The VFIO/IOMMUFD provider returns
 `EOPNOTSUPP` for interrupt-affinity validation until physical-provider policy
-is designed. Interrupt, quiesce, and reset hooks are exercised by lifecycle
-fault-injection tests.
+and active-event signaling until physical-provider policy is designed. The
+mock active-event path records the event CPU and count while the device is
+active, but does not raise an interrupt. Interrupt, quiesce, and reset hooks
+are exercised by lifecycle fault-injection tests.
 
 The first provider is a test-only in-kernel provider with no physical device.
 The VFIO/IOMMUFD provider is the first externally visible implementation. The
@@ -304,7 +307,7 @@ kernel, firmware, BIOS settings, IOMMU mode, CPU set, and artifact location.
 | P11-MMIO-02 | Access control | Read or write one byte outside each mapped extent | Worker receives a contained fault; domain fails stop-safe; CPU returns to Linux. |
 | P11-MMIO-03 | Negative BAR | Unsupported BAR, offset, size, cache mode, overlap, or executable request | Fails during admission; no sealed mapping is installed. |
 | P11-IRQ-01 | Interrupt policy | Attempt to route a device vector to an owned CPU; the current mock uses synthetic affinity admission | Admission or activation fails before worker entry. |
-| P11-IRQ-02 | Masking | Device event while domain is active | No device IRQ executes on an owned CPU; owner IRQ and interrupt counters remain zero. |
+| P11-IRQ-02 | Masking | Device event while domain is active; the current mock uses control-plane synthetic event signaling | No device IRQ executes on an owned CPU; owner IRQ and interrupt counters remain zero. |
 | P11-LIFE-01 | Rollback | Failure after DMA map, MMIO map, interrupt mask, or CPU admission | Entire domain rolls back or fails terminal; no mixed Linux/accelerator state is observable. |
 | P11-LIFE-02 | Normal quiesce | Device has in-flight DMA during cooperative stop | Bounded quiet condition completes; mappings are removed only after quiesce. |
 | P11-LIFE-03 | Forced recovery | Worker fault while device is busy | Emergency exit, mask, bounded quiesce timeout, reset, unmap, and Linux reattachment all complete without host reboot. |
@@ -324,9 +327,10 @@ evidence. A physical-device result without the complete mapping, fault,
 interrupt, rollback, and regression matrix is only a smoke test and must not be
 described as Phase 11 completion.
 
-Current mock-provider evidence closes `P11-IRQ-01` only for synthetic
-vector-affinity admission. `P11-IRQ-02`, physical-provider affinity policy,
-and all physical-device gates remain open.
+Current mock-provider evidence closes `P11-IRQ-01` and `P11-IRQ-02` only for
+synthetic vector-affinity admission and synthetic active events. Physical
+interrupt routing and masking policy, real event delivery, and all
+physical-device gates remain open.
 
 ## Implementation order
 

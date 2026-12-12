@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
@@ -31,6 +32,9 @@ static bool terminal_state(uint32_t state)
 		state == CPU_ACCEL_STATE_WATCHDOG ||
 		state == CPU_ACCEL_STATE_ESCAPED;
 }
+
+static void wait_for_domain_terminal(struct cpu_accel_handle *handle,
+				     struct cpu_accel_domain_status *status);
 
 static void expect_ioctl_failure(const char *message, int result,
 				 int expected)
@@ -487,6 +491,137 @@ static void test_device_manager_death(void)
 	capabilities.device_epoch = device_epoch;
 	errno = 0;
 	expect_ioctl_failure("get capabilities after manager death",
+			     ioctl(handle.fd,
+				   CPU_ACCEL_IOC_DEVICE_GET_CAPABILITIES,
+				   &capabilities), ENOENT);
+	cpu_accel_close(&handle);
+}
+
+static void test_device_descriptor_lifecycle(unsigned int cpu)
+{
+	struct cpu_accel_device_attach attach = {
+		.provider = CPU_ACCEL_DEVICE_PROVIDER_MOCK,
+	};
+	struct cpu_accel_domain_config config = {
+		.cpu_count = 1,
+		.flags = CPU_ACCEL_FLAG_IRQS_OFF,
+		.workload = CPU_ACCEL_WORKLOAD_TIMESTAMP,
+		.duration_ns = 5000000000ULL,
+		.period_ns = 1000000,
+		.cpus = { cpu },
+	};
+	struct cpu_accel_device_capabilities capabilities = {};
+	struct cpu_accel_device_status device_status = {};
+	struct cpu_accel_domain_status status = {};
+	struct cpu_accel_handle handle;
+	int sockets[2];
+	int exit_pipe[2];
+	pid_t child;
+	uint64_t device_epoch;
+	char done_marker = 'D';
+	int iommufd;
+	int device_fd;
+	int received_fd;
+	int child_status;
+
+	config.cpus[0] = cpu;
+	if (socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) < 0)
+		fail("create device descriptor lifecycle socketpair");
+	if (pipe(exit_pipe) < 0)
+		fail("create device descriptor lifecycle pipe");
+	iommufd = eventfd(0, EFD_CLOEXEC);
+	device_fd = eventfd(0, EFD_CLOEXEC);
+	if (iommufd < 0 || device_fd < 0)
+		fail("create device descriptor lifecycle eventfds");
+
+	child = fork();
+	if (child < 0)
+		fail("fork device descriptor lifecycle child");
+	if (!child) {
+		close(sockets[0]);
+		close(exit_pipe[1]);
+		close(iommufd);
+		if (recv_fd(sockets[1], &received_fd) < 0)
+			_exit(1);
+		close(sockets[1]);
+		if (read(exit_pipe[0], &done_marker, 1) != 1)
+			_exit(1);
+		close(received_fd);
+		close(exit_pipe[0]);
+		_exit(0);
+	}
+
+	close(sockets[1]);
+	close(exit_pipe[0]);
+	if (cpu_accel_open(&handle) < 0)
+		fail("open device descriptor lifecycle test");
+	if (cpu_accel_domain_config(&handle, &config) < 0)
+		fail("configure device descriptor lifecycle domain");
+
+	attach.iommufd = iommufd;
+	attach.device_fd = device_fd;
+	if (ioctl(handle.fd, CPU_ACCEL_IOC_DEVICE_ATTACH, &attach) < 0)
+		fail("attach device descriptor lifecycle provider");
+	device_epoch = attach.device_epoch;
+	close(iommufd);
+
+	if (cpu_accel_domain_start(&handle) < 0)
+		fail("start device descriptor lifecycle domain");
+	if (send_fd(sockets[0], device_fd) < 0)
+		fail("pass device descriptor lifecycle fd");
+	close(device_fd);
+
+	device_status.device_epoch = device_epoch;
+	if (ioctl(handle.fd, CPU_ACCEL_IOC_DEVICE_STATUS,
+		  &device_status) < 0)
+		fail("get active device descriptor lifecycle status");
+	if (device_status.state != CPU_ACCEL_DEVICE_STATE_ACTIVE ||
+	    device_status.dma_mapping_count ||
+	    device_status.mmio_mapping_count) {
+		fprintf(stderr,
+			"descriptor lifecycle device did not stay active\n");
+		exit(1);
+	}
+
+	if (cpu_accel_domain_status(&handle, &status) < 0)
+		fail("get active device descriptor lifecycle status");
+	if (status.state != CPU_ACCEL_STATE_RUNNING ||
+	    status.terminal_workers != 0) {
+		fprintf(stderr,
+			"descriptor lifecycle domain did not remain active\n");
+		exit(1);
+	}
+
+	if (cpu_accel_stop(&handle) < 0 && errno != EALREADY)
+		fail("stop device descriptor lifecycle domain");
+	wait_for_domain_terminal(&handle, &status);
+	if (status.state != CPU_ACCEL_STATE_STOPPED || status.result) {
+		fprintf(stderr,
+			"descriptor lifecycle domain ended with state %u result %d\n",
+			status.state, status.result);
+		exit(1);
+	}
+	if (cpu_accel_exit(&handle) < 0)
+		fail("exit device descriptor lifecycle domain");
+	if (cpu_accel_reset(&handle) < 0)
+		fail("reset device descriptor lifecycle test");
+	cpu_accel_close(&handle);
+
+	if (write(exit_pipe[1], &done_marker, 1) != 1)
+		fail("release device descriptor lifecycle holder");
+	close(exit_pipe[1]);
+	if (waitpid(child, &child_status, 0) < 0)
+		fail("wait device descriptor lifecycle child");
+	if (!WIFEXITED(child_status) || WEXITSTATUS(child_status)) {
+		fprintf(stderr, "device descriptor lifecycle child failed\n");
+		exit(1);
+	}
+
+	if (cpu_accel_open(&handle) < 0)
+		fail("reopen after device descriptor lifecycle");
+	capabilities.device_epoch = device_epoch;
+	errno = 0;
+	expect_ioctl_failure("get capabilities after descriptor lifecycle",
 			     ioctl(handle.fd,
 				   CPU_ACCEL_IOC_DEVICE_GET_CAPABILITIES,
 				   &capabilities), ENOENT);
@@ -1334,6 +1469,7 @@ int main(int argc, char **argv)
 	}
 	test_device_reset();
 	test_device_manager_death();
+	test_device_descriptor_lifecycle(cpu);
 	test_device_domain_lifecycle(cpu);
 	test_device_mmio_unmap_failure(cpu);
 	test_device_interrupt_route_failure(cpu);

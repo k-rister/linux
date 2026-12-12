@@ -443,6 +443,11 @@ struct cpu_accel_vfio_iommufd_state {
 	bool admission_only;
 };
 
+struct cpu_accel_mock_provider_state {
+	struct file *iommufd_file;
+	struct file *device_file;
+};
+
 static DEFINE_XARRAY(cpu_accel_vfio_iommufd_devices);
 static DEFINE_MUTEX(cpu_accel_vfio_iommufd_lock);
 
@@ -1722,13 +1727,55 @@ static int cpu_accel_mock_validate_attach(struct cpu_accel_device *dev,
 					  const struct cpu_accel_device_attach *attach)
 {
 	int ret = cpu_accel_mock_fault("validate_attach");
+	struct cpu_accel_mock_provider_state *state;
+	struct file *iommufd_file = NULL;
+	struct file *device_file = NULL;
 
-	(void)dev;
 	if (ret)
 		return ret;
-	if (attach->iommufd != -1 || attach->device_fd != -1)
+	if (attach->iommufd < -1 || attach->device_fd < -1)
 		return -EINVAL;
+	if (attach->iommufd == -1 && attach->device_fd == -1)
+		return 0;
+
+	state = kzalloc_obj(*state, GFP_KERNEL);
+	if (!state)
+		return -ENOMEM;
+	if (attach->iommufd >= 0) {
+		iommufd_file = fget(attach->iommufd);
+		if (!iommufd_file)
+			goto fail_iommufd;
+	}
+	if (attach->device_fd >= 0) {
+		device_file = fget(attach->device_fd);
+		if (!device_file)
+			goto fail_device;
+	}
+	state->iommufd_file = iommufd_file;
+	state->device_file = device_file;
+	dev->device.provider_private = state;
 	return 0;
+
+fail_device:
+	fput(iommufd_file);
+fail_iommufd:
+	kfree(state);
+	return -EBADF;
+}
+
+static void cpu_accel_mock_release_provider_files(struct cpu_accel_device *dev)
+{
+	struct cpu_accel_mock_provider_state *state =
+		dev->device.provider_private;
+
+	if (!state)
+		return;
+	if (state->iommufd_file)
+		fput(state->iommufd_file);
+	if (state->device_file)
+		fput(state->device_file);
+	kfree(state);
+	dev->device.provider_private = NULL;
 }
 
 static int cpu_accel_mock_fill_capabilities(struct cpu_accel_device *dev,
@@ -1924,6 +1971,7 @@ static int cpu_accel_mock_release(struct cpu_accel_device *dev)
 
 	if (ret)
 		return ret;
+	cpu_accel_mock_release_provider_files(dev);
 	WRITE_ONCE(cpu_accel_mock_provider_dma_busy, false);
 	WRITE_ONCE(cpu_accel_mock_provider_recovery, false);
 	WRITE_ONCE(cpu_accel_mock_provider_recovery_order, 0);

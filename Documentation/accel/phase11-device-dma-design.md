@@ -6,8 +6,9 @@ Branch: `codex/accelerator-v7.3-rebase`
 	mock MMIO control-plane mapping, sealed-worker provider-page exposure,
 	internal provider-ops boundary, mock-provider fault injection, VFIO and
 	IOMMUFD admission, and negative MMIO admission are implemented, including
-	duplicate-pair rejection, contained out-of-range provider-page faults, and
-	test-only synthetic busy-quiesce ordering; no SDK or runtime integration
+	duplicate-pair rejection, contained out-of-range provider-page faults,
+	test-only synthetic busy-quiesce ordering, manager-death cleanup, and mock
+	descriptor lifetime ownership; no physical-device runtime is claimed
 
 ## Objective
 
@@ -27,16 +28,17 @@ considered.
 
 Phase 10 provides CPU execution ownership, protected user execution, a static
 multi-worker domain, bounded SPSC queues, owner-aware kernel coordination, and
-recovery without rebooting Linux. It does not own a device or a DMA path. In
-particular, the current implementation has no:
+recovery without rebooting Linux. Phase 11 adds the ABI 26 control plane, mock
+control-plane mappings, synthetic interrupt and quiesce behavior, manager-death
+cleanup, and an admission-only VFIO/IOMMUFD profile. The remaining physical
+device boundary has no:
 
-* VFIO or IOMMUFD device integration;
-* device-to-domain lifetime binding;
-* fixed DMA map or unmap transaction;
-* BAR or MMIO mapping in the sealed accelerator address space;
-* device interrupt masking or routing policy;
-* device quiesce or reset integration;
-* device fault-injection or malicious-DMA test.
+* bound production device or real-device dataplane;
+* IOMMU-enforced physical DMA transaction;
+* physical BAR, MMIO, or DMA scratchpad workload;
+* physical interrupt routing, delivery, or hiding guarantee;
+* hardware timeout, reset, or malicious-DMA evidence;
+* environment-gated physical performance result.
 
 ## Design principles
 
@@ -342,8 +344,13 @@ is closed for mock control-plane manager death: killing the manager while a
 two-worker kernel domain and an attached MMIO-only mock device are active leads
 to cooperative worker terminalization, normal provider quiesce, MMIO unmap,
 device-epoch release, Linux mode, and a clean module. Physical interrupt
-routing and masking policy, real event delivery, the remaining lifecycle and
-provider-failure gates, and all physical-device gates remain open.
+device-epoch release, Linux mode, and a clean module. `P11-LIFE-05` is closed
+for mock descriptor ownership: the provider takes file references at attach,
+the manager may close one descriptor after preparation, another descriptor may
+be transferred with `SCM_RIGHTS`, the domain may remain active after the
+manager closes its remaining reference, and release drops the provider-owned
+references. Physical interrupt routing and masking policy, real event delivery,
+the remaining provider-failure gates, and all physical-device gates remain open.
 
 ## Implementation order
 

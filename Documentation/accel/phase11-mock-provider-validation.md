@@ -704,6 +704,44 @@ Remote evidence is retained in
 model. It does not exercise physical BARs, physical DMA, or a physical
 dataplane, and does not claim Phase 11 completion.
 
+## Descriptor-lifetime follow-up
+
+The mock provider now takes kernel file references for supplied `iommufd` and
+`device_fd` descriptors at attachment and drops only references it owns during
+release. The lifecycle test supplies two test-only `eventfd` descriptors, closes
+`iommufd` after preparation, transfers `device_fd` to a child with
+`SCM_RIGHTS`, and closes the manager's local `device_fd` while the domain is
+active. The child keeps the last userspace reference until the domain has
+stopped, exited, and reset; the prior device epoch then returns `ENOENT`.
+
+The active state is checked with the device `ACTIVE`, zero mappings, and the
+domain `RUNNING` with no terminal workers. The same run stops and resets the
+domain, releases the holder child, and reopens the manager only after release.
+This proves mock file-reference ownership and clean epoch retirement; it does
+not bind a real VFIO/IOMMUFD pair, expose physical BARs, permit physical DMA,
+or implement a real dataplane.
+
+| Descriptor-lifetime artifact | SHA-256 |
+|---|---|
+| `cpu_accel.ko` | `5b8669902e92efe313f097d021406e62298f83f38031d5b28a07407b45df3024` |
+| `test-uapi-lifecycle` | `f7885083e6e1fafa742280c5e10d8831a84509d0cef9d84989d463569ffb9089` |
+
+| Descriptor-lifetime gate | Result |
+|---|---|
+| Simon-config `cpu_accel.ko` build | Pass |
+| Focused `test-uapi-lifecycle` build | Pass |
+| Lifecycle suite | Pass with target CPU 4 from a clean module reload at `2026-12-12T13:34:41Z` |
+| Active descriptor exchange | Pass with the manager-side references closed, the child holding `device_fd`, device state `ACTIVE`, zero mappings, and domain state `RUNNING` |
+| Release and epoch retirement | Pass with stop, exit, reset, child release, and prior epoch `ENOENT` |
+| Module and parameter residue | Pass with refcount 0, empty `mock_provider_fail_op`, busy delay 0, recovery order 0, route CPU `-1`, active-event trigger 0, and event count 1 |
+| Dmesg residue | Pass with `cpu_accel` count 47 before and after; delta zero |
+
+Remote evidence is retained in
+`/root/accel-phase11-vfio-r3-7.3.0-accel-phase11-vfio-3/life05-descriptor-r1/run-final.log`.
+`P11-LIFE-05` is closed for this mock-provider descriptor-reference ownership
+model. It does not exercise physical provider descriptors, physical BARs,
+physical DMA, or a physical dataplane, and does not claim Phase 11 completion.
+
 ## Evidence
 
 Canonical remote evidence is retained under `/root/accel-phase11`:

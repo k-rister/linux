@@ -156,6 +156,25 @@ static int read_mock_provider_event_cpu(void)
 	return cpu;
 }
 
+static unsigned long long read_mock_provider_quiesce_sequence(void)
+{
+	const char *path =
+		"/sys/module/cpu_accel/parameters/mock_provider_quiesce_sequence";
+	FILE *parameter = fopen(path, "r");
+	unsigned long long sequence;
+
+	if (!parameter)
+		fail("read mock provider quiesce sequence");
+	if (fscanf(parameter, "%llu", &sequence) != 1) {
+		fclose(parameter);
+		errno = EIO;
+		fail("read mock provider quiesce sequence");
+	}
+	if (fclose(parameter))
+		fail("close mock provider quiesce sequence");
+	return sequence;
+}
+
 static unsigned int test_target_cpu(void)
 {
 	cpu_set_t allowed;
@@ -975,23 +994,33 @@ static void test_device_reset_failure(unsigned int cpu)
 }
 
 static void test_smp_manager_crash(const unsigned int *cpus,
-				   unsigned int cpu_count)
+					   unsigned int cpu_count)
 {
+	struct cpu_accel_device_attach device_attach = {
+		.iommufd = -1,
+		.device_fd = -1,
+		.provider = CPU_ACCEL_DEVICE_PROVIDER_MOCK,
+	};
+	struct cpu_accel_device_mmio_map mmio_map = {};
+	struct cpu_accel_device_status device_status = {};
 	struct cpu_accel_domain_config config = {
 		.cpu_count = cpu_count,
 		.flags = CPU_ACCEL_FLAG_IRQS_OFF |
 			 CPU_ACCEL_FLAG_PERSISTENT,
 		.workload = CPU_ACCEL_WORKLOAD_TIMESTAMP,
-		.duration_ns = 5000000000ULL,
+		.duration_ns = 60000000000ULL,
 		.period_ns = 1000000,
 	};
 	struct cpu_accel_domain_status status = {};
 	int pipes[2];
 	pid_t child;
-	char marker;
+	uint64_t device_epoch;
+	unsigned long long initial_quiesce_sequence;
+	unsigned long long final_quiesce_sequence;
 	struct cpu_accel_handle handle;
 
 	copy_smp_cpus(&config, cpus, cpu_count);
+	initial_quiesce_sequence = read_mock_provider_quiesce_sequence();
 	if (pipe(pipes) < 0)
 		fail("create SMP manager crash pipe");
 	child = fork();
@@ -1008,17 +1037,46 @@ static void test_smp_manager_crash(const unsigned int *cpus,
 			fail("pin SMP manager crash child");
 		if (cpu_accel_open(&handle) < 0)
 			fail("open SMP manager crash device");
+		if (ioctl(handle.fd, CPU_ACCEL_IOC_DEVICE_ATTACH,
+			  &device_attach) < 0)
+			fail("attach SMP manager crash mock device");
+		for (unsigned int index = 0; index < cpu_count; index++) {
+			mmio_map = (struct cpu_accel_device_mmio_map){
+				.device_epoch = device_attach.device_epoch,
+				.size_bytes = 4096,
+				.bar_index = 0,
+				.worker_index = index,
+			};
+			if (ioctl(handle.fd, CPU_ACCEL_IOC_DEVICE_MMIO_MAP,
+				  &mmio_map) < 0)
+				fail("map SMP manager crash MMIO region");
+		}
 		if (cpu_accel_domain_config(&handle, &config) < 0)
 			fail("configure SMP manager crash domain");
 		if (cpu_accel_domain_start(&handle) < 0)
 			fail("start SMP manager crash domain");
-		if (write(pipes[1], "R", 1) != 1)
+		device_status.device_epoch = device_attach.device_epoch;
+		if (ioctl(handle.fd, CPU_ACCEL_IOC_DEVICE_STATUS,
+			  &device_status) < 0)
+			fail("get active SMP manager crash device status");
+		if (device_status.state !=
+			    CPU_ACCEL_DEVICE_STATE_ACTIVE ||
+		    device_status.dma_mapping_count ||
+		    device_status.mmio_mapping_count != cpu_count) {
+			fprintf(stderr,
+				"SMP manager crash device did not stay active\n");
+			_exit(1);
+		}
+		if (write(pipes[1], &device_attach.device_epoch,
+			  sizeof(device_attach.device_epoch)) !=
+		    sizeof(device_attach.device_epoch))
 			fail("signal SMP manager crash start");
 		pause();
 		_exit(0);
 	}
 	close(pipes[1]);
-	if (read(pipes[0], &marker, 1) != 1 || marker != 'R')
+	if (read(pipes[0], &device_epoch, sizeof(device_epoch)) !=
+	    sizeof(device_epoch))
 		fail("wait for SMP manager crash start");
 	close(pipes[0]);
 	if (kill(child, SIGKILL) < 0)
@@ -1040,6 +1098,20 @@ static void test_smp_manager_crash(const unsigned int *cpus,
 			status.terminal_workers, status.worker_count);
 		exit(1);
 	}
+	final_quiesce_sequence = read_mock_provider_quiesce_sequence();
+	if (final_quiesce_sequence - initial_quiesce_sequence != 4) {
+		fprintf(stderr,
+			"SMP manager crash left quiesce sequence delta %llu\n",
+			final_quiesce_sequence - initial_quiesce_sequence);
+		exit(1);
+	}
+	device_status = (struct cpu_accel_device_status){
+		.device_epoch = device_epoch,
+	};
+	errno = 0;
+	expect_ioctl_failure("get released SMP manager crash device",
+			     ioctl(handle.fd, CPU_ACCEL_IOC_DEVICE_STATUS,
+				   &device_status), ENOENT);
 	if (cpu_accel_reset(&handle) < 0)
 		fail("reset after SMP manager crash");
 	cpu_accel_close(&handle);

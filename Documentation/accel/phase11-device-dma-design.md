@@ -337,10 +337,13 @@ forced-recovery control-plane ordering: a worker escape while the mock device
 is synthetically busy leads to interrupt masking, begin quiesce, reset, DMA
 unmap, per-worker MMIO unmap, terminal `ESCAPED` state, Linux-mode workers,
 and an attached device with zero mappings. Worker escape supplies the fault;
-the bounded synthetic busy interval is not a hardware timeout. Physical
-interrupt routing and masking policy, real event delivery, the remaining
-lifecycle and provider-failure gates, and all physical-device gates remain
-open.
+the bounded synthetic busy interval is not a hardware timeout. `P11-LIFE-04`
+is closed for mock control-plane manager death: killing the manager while a
+two-worker kernel domain and an attached MMIO-only mock device are active leads
+to cooperative worker terminalization, normal provider quiesce, MMIO unmap,
+device-epoch release, Linux mode, and a clean module. Physical interrupt
+routing and masking policy, real event delivery, the remaining lifecycle and
+provider-failure gates, and all physical-device gates remain open.
 
 ## Implementation order
 

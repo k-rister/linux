@@ -635,8 +635,8 @@ delay to zero on every exit path.
 The synthetic busy interval waits with preemption-safe `cpu_relax()` pacing
 rather than calling `msleep()`. The latter attempted to schedule from the
 non-scheduling user-exit path and produced a kernel warning during development.
-The busy wait keeps the mock state bounded without invoking the Linux
-scheduler during forced recovery.
+The busy wait keeps the mock state bounded without invoking the Linux scheduler
+during forced recovery.
 
 | Forced-recovery artifact | SHA-256 |
 |---|---|
@@ -665,6 +665,44 @@ control-plane ordering model. Worker escape supplies the forced fault, and the
 25 ms synthetic busy interval is not a hardware timeout. It does not perform
 real DMA, exercise physical BARs or physical interrupts, close `P11-FAULT-01`
 device-timeout behavior, or claim Phase 11 completion.
+
+## Active manager-death follow-up
+
+The SMP manager-crash lifecycle test now attaches a mock device while a
+two-worker kernel timestamp domain is active, maps one MMIO extent per worker,
+and kills the manager after confirming `ACTIVE` state with zero DMA mappings
+and two live MMIO mappings. Manager close requests a cooperative stop; the
+workers become terminal, the provider completes normal begin/mask/end quiesce,
+the two MMIO mappings are removed, the device epoch is released, and the
+manager plus both workers return to Linux mode.
+
+The active kernel-workload gate cannot include region-backed DMA in the same
+run because a non-user kernel domain requires zero attached regions, while
+mock DMA admission requires an attached workload region. Device DMA release on
+manager death remains independently covered by the earlier idle-domain manager
+death gate with one live DMA mapping. The active gate therefore proves
+concurrent active-domain and attached-device manager cleanup through MMIO; it
+does not prove both mapping families in one process.
+
+| Manager-death artifact | SHA-256 |
+|---|---|
+| `cpu_accel.ko` | `a229ebb198b25fcc8a6c949ae5d8a1cecd1fb694488687681c9be8c86ebc530e` |
+| `test-uapi-lifecycle` | `bc1cef91eec78743a6a4eef6519d7fd6471d7d965da0c742163d0b6e896f3409` |
+
+| Manager-death gate | Result |
+|---|---|
+| Lifecycle suite | Pass from a clean module reload with manager and target CPUs 0/4/5 at `2026-12-12T02:51:13Z` |
+| Active manager crash | Pass with one MMIO mapping per worker, zero DMA mappings, and device state `ACTIVE` before manager death |
+| Terminal cleanup | Pass with normal quiesce sequence delta four, both workers terminal, manager in Linux mode, and domain terminal state |
+| Device release | Pass with the prior device epoch returning `ENOENT` after manager death |
+| Module and parameter residue | Pass with refcount 0, empty `mock_provider_fail_op`, busy delay 0, and recovery order 0 |
+| Dmesg residue | Pass with `cpu_accel` count 9 before and after; delta zero |
+
+Remote evidence is retained in
+`/root/accel-phase11-vfio-r3-7.3.0-accel-phase11-vfio-3/life03-recovery-r1/life04-manager-death-r7.log`.
+`P11-LIFE-04` is closed for this mock-provider manager-death control-plane
+model. It does not exercise physical BARs, physical DMA, or a physical
+dataplane, and does not claim Phase 11 completion.
 
 ## Evidence
 

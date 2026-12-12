@@ -253,12 +253,18 @@ static void test_device_contract(struct cpu_accel_handle *handle)
 			     ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_ATTACH,
 				   &attach), EINVAL);
 	attach.provider = CPU_ACCEL_DEVICE_PROVIDER_MOCK;
-	attach.iommufd = 0;
+	attach.iommufd = -2;
 	errno = 0;
-	expect_ioctl_failure("attach mock device with IOMMUFD",
+	expect_ioctl_failure("attach mock device with invalid iommufd",
 			     ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_ATTACH,
 				   &attach), EINVAL);
 	attach.iommufd = -1;
+	attach.device_fd = -2;
+	errno = 0;
+	expect_ioctl_failure("attach mock device with invalid device_fd",
+			     ioctl(handle->fd, CPU_ACCEL_IOC_DEVICE_ATTACH,
+				   &attach), EINVAL);
+	attach.device_fd = -1;
 
 	set_mock_provider_fail_op("validate_attach");
 	errno = 0;

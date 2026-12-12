@@ -742,6 +742,49 @@ Remote evidence is retained in
 model. It does not exercise physical provider descriptors, physical BARs,
 physical DMA, or a physical dataplane, and does not claim Phase 11 completion.
 
+## Provider-timeout follow-up
+
+The mock provider adds a test-only never-quiet mode and a bounded quiesce
+timeout. In forced recovery, interrupt masking arms the synthetic busy state.
+`begin_quiesce` then waits the configurable test-only interval, records one
+busy interval and one timeout, and returns `-ETIMEDOUT` while retaining the busy
+state. The terminal path requests provider reset, reset clears the synthetic
+busy state, and DMA plus per-worker MMIO mappings are invalidated despite the
+failed quiesce. The domain records terminal `ERROR` with result `-ETIMEDOUT`.
+
+The SMP harness exposes
+`--mock-device-quiesce-timeout-ms N`. The focused case requires a two-CPU
+user-OSLAT mock-MMIO domain and a worker escape. It arms a 25 ms timeout and
+requires one busy interval, four quiesce/unmap sequence steps, one timeout, and
+the complete operation order: interrupt mask, begin quiesce, reset, DMA unmap,
+and both MMIO unmaps. The ABI contract now verifies that a mock attach rejects
+`iommufd` or `device_fd` values below `-1`, allowing valid file references to be
+owned as required by the descriptor-lifecycle model.
+
+| Provider-timeout artifact | SHA-256 |
+|---|---|
+| `cpu_accel.ko` | `699e09dc03e8a521602487589e0ff7720c9b9af40e3a3cdf2c2087276e46994d` |
+| `test-uapi-contract` | `86d4e1de35c9ce04ae2d16b1527f3886025b208cdba9da5c83e899e719ab43a4` |
+| `test-uapi-lifecycle` | `f7885083e6e1fafa742280c5e10d8831a84509d0cef9d84989d463569ffb9089` |
+| `cpu-accel-testctl` | `a36f885ea15271cbfb439781ccd712f17e250b98f79b66803c994bb60af95886` |
+
+| Provider-timeout gate | Result |
+|---|---|
+| ABI contract | Pass at `2026-12-12T17:12:48Z` |
+| Lifecycle suite | Pass with target CPU 4 |
+| Focused never-quiet timeout | Pass with domain state `ERROR`, result `-ETIMEDOUT`, `busy_count=1`, `sequence=4`, `timeout_count=1`, operation order `0x3f`, two terminal workers, and Linux mode |
+| Device cleanup | Pass with device state `FAILED`, result `-ETIMEDOUT`, zero DMA mappings, and zero MMIO mappings |
+| Normal two-worker mock regression | Pass after the focused timeout run |
+| Module and parameter residue | Pass with refcount 0, empty failure operation, busy delay 0, never-quiet mode false, timeout 0, timeout count 1, recovery order 0, route CPU `-1`, active-event trigger 0, and event count 1 |
+| Dmesg residue | Pass with `cpu_accel` count 47 before and after; delta zero |
+
+Remote evidence is retained in
+`/root/accel-phase11-vfio-r3-7.3.0-accel-phase11-vfio-3/fault01-timeout-r1/regression-final.log`
+and `focused-final.log`. `P11-FAULT-01` is closed for this synthetic
+mock-provider timeout model. The bounded interval is supplied by a test
+parameter, not hardware, and does not close `P11-FAULT-02`, `P11-FAULT-03`, any
+physical-device gate, or Phase 11 completion.
+
 ## Evidence
 
 Canonical remote evidence is retained under `/root/accel-phase11`:

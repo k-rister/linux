@@ -8,7 +8,8 @@ Branch: `codex/accelerator-v7.3-rebase`
 	IOMMUFD admission, and negative MMIO admission are implemented, including
 	duplicate-pair rejection, contained out-of-range provider-page faults,
 	test-only synthetic busy-quiesce ordering, manager-death cleanup, and mock
-	descriptor lifetime ownership; no physical-device runtime is claimed
+	descriptor lifetime ownership, plus a bounded synthetic never-quiet
+	provider timeout; no physical-device runtime is claimed
 
 ## Objective
 
@@ -350,7 +351,12 @@ the manager may close one descriptor after preparation, another descriptor may
 be transferred with `SCM_RIGHTS`, the domain may remain active after the
 manager closes its remaining reference, and release drops the provider-owned
 references. Physical interrupt routing and masking policy, real event delivery,
-the remaining provider-failure gates, and all physical-device gates remain open.
+the reset-failure and concurrent-failure gates, and all physical-device gates
+remain open. `P11-FAULT-01` is closed for the synthetic mock-provider timeout:
+forced recovery masks the never-quiet mock device, waits a bounded test-only
+interval, records `-ETIMEDOUT`, resets the provider, invalidates DMA and MMIO
+mappings, returns both workers to Linux, and leaves an explicit terminal
+`ERROR` result. This does not measure or validate a hardware timeout.
 
 ## Implementation order
 

@@ -569,6 +569,9 @@ static unsigned int cpu_accel_mock_provider_dma_busy_delay_ms;
 static bool cpu_accel_mock_provider_dma_busy;
 static u64 cpu_accel_mock_provider_dma_busy_count;
 static u64 cpu_accel_mock_provider_quiesce_sequence;
+static bool cpu_accel_mock_provider_never_quiesce;
+static unsigned int cpu_accel_mock_provider_quiesce_timeout_ms = 100;
+static u64 cpu_accel_mock_provider_quiesce_timeout_count;
 static bool cpu_accel_mock_provider_recovery;
 static u32 cpu_accel_mock_provider_recovery_order;
 
@@ -622,6 +625,18 @@ module_param_named(mock_provider_quiesce_sequence,
 		   cpu_accel_mock_provider_quiesce_sequence, ullong, 0444);
 MODULE_PARM_DESC(mock_provider_quiesce_sequence,
 		 "test-only mock-provider quiesce and unmap sequence count");
+module_param_named(mock_provider_never_quiesce,
+		   cpu_accel_mock_provider_never_quiesce, bool, 0644);
+MODULE_PARM_DESC(mock_provider_never_quiesce,
+		 "test-only provider model that never reaches quiet state");
+module_param_named(mock_provider_quiesce_timeout_ms,
+		   cpu_accel_mock_provider_quiesce_timeout_ms, uint, 0644);
+MODULE_PARM_DESC(mock_provider_quiesce_timeout_ms,
+		 "test-only bounded never-quiet provider timeout");
+module_param_named(mock_provider_quiesce_timeout_count,
+		   cpu_accel_mock_provider_quiesce_timeout_count, ullong, 0444);
+MODULE_PARM_DESC(mock_provider_quiesce_timeout_count,
+		 "test-only never-quiet provider timeout count");
 module_param_named(mock_provider_recovery_order,
 		   cpu_accel_mock_provider_recovery_order, uint, 0444);
 MODULE_PARM_DESC(mock_provider_recovery_order,
@@ -1628,6 +1643,26 @@ static int cpu_accel_device_mappings_clear(struct cpu_accel_device *dev)
 	return result;
 }
 
+static int cpu_accel_device_fail_terminal(struct cpu_accel_device *dev,
+					  int result)
+{
+	const struct cpu_accel_provider_ops *ops = dev->device.ops;
+	int ret;
+
+	if (ops && ops->reset) {
+		ret = ops->reset(dev);
+		if (ret)
+			result = ret;
+	}
+	ret = cpu_accel_device_mappings_clear(dev);
+	if (ret)
+		result = ret;
+	dev->device.state = CPU_ACCEL_DEVICE_STATE_FAILED;
+	dev->device.result = result;
+	dev->device.terminal_ns = ktime_get_ns();
+	return result;
+}
+
 static int cpu_accel_device_terminal(struct cpu_accel_device *dev, bool failed)
 {
 	int ret;
@@ -1648,8 +1683,12 @@ static int cpu_accel_device_terminal(struct cpu_accel_device *dev, bool failed)
 		}
 		if (dev->device.ops && dev->device.ops->begin_quiesce) {
 			ret = dev->device.ops->begin_quiesce(dev);
-			if (ret)
+			if (ret) {
+				if (ret == -ETIMEDOUT)
+					return cpu_accel_device_fail_terminal(dev,
+									     ret);
 				goto fail;
+			}
 			dev->device.state = CPU_ACCEL_DEVICE_STATE_QUIESCING;
 		}
 		if (dev->device.ops && dev->device.ops->reset) {
@@ -1972,6 +2011,7 @@ static int cpu_accel_mock_release(struct cpu_accel_device *dev)
 	if (ret)
 		return ret;
 	cpu_accel_mock_release_provider_files(dev);
+	WRITE_ONCE(cpu_accel_mock_provider_never_quiesce, false);
 	WRITE_ONCE(cpu_accel_mock_provider_dma_busy, false);
 	WRITE_ONCE(cpu_accel_mock_provider_recovery, false);
 	WRITE_ONCE(cpu_accel_mock_provider_recovery_order, 0);
@@ -1998,7 +2038,10 @@ static int cpu_accel_mock_mask_interrupts(struct cpu_accel_device *dev)
 	    READ_ONCE(cpu_accel_mock_provider_dma_busy_delay_ms))
 		WRITE_ONCE(cpu_accel_mock_provider_dma_busy, true);
 	if (dev->device.state == CPU_ACCEL_DEVICE_STATE_ACTIVE &&
-	    READ_ONCE(cpu_accel_mock_provider_dma_busy_delay_ms)) {
+	    (READ_ONCE(cpu_accel_mock_provider_dma_busy_delay_ms) ||
+	     READ_ONCE(cpu_accel_mock_provider_never_quiesce))) {
+		if (READ_ONCE(cpu_accel_mock_provider_never_quiesce))
+			WRITE_ONCE(cpu_accel_mock_provider_dma_busy, true);
 		WRITE_ONCE(cpu_accel_mock_provider_recovery, true);
 		WRITE_ONCE(cpu_accel_mock_provider_recovery_order,
 			   cpu_accel_mock_provider_recovery_order |
@@ -2022,6 +2065,23 @@ static int cpu_accel_mock_begin_quiesce(struct cpu_accel_device *dev)
 	(void)dev;
 	if (ret)
 		return ret;
+	if (READ_ONCE(cpu_accel_mock_provider_never_quiesce) &&
+	    READ_ONCE(cpu_accel_mock_provider_recovery)) {
+		delay_ms = READ_ONCE(cpu_accel_mock_provider_quiesce_timeout_ms);
+		if (!delay_ms)
+			return -EINVAL;
+		WRITE_ONCE(cpu_accel_mock_provider_dma_busy, true);
+		cpu_accel_mock_provider_dma_busy_count++;
+		deadline = ktime_get_ns() + delay_ms * NSEC_PER_MSEC;
+		while (ktime_before(ktime_get(), deadline))
+			cpu_relax();
+		cpu_accel_mock_provider_quiesce_timeout_count++;
+		cpu_accel_mock_provider_quiesce_sequence++;
+		WRITE_ONCE(cpu_accel_mock_provider_recovery_order,
+			   cpu_accel_mock_provider_recovery_order |
+			   CPU_ACCEL_MOCK_RECOVERY_ORDER_BEGIN);
+		return -ETIMEDOUT;
+	}
 	if (READ_ONCE(cpu_accel_mock_provider_dma_busy)) {
 		cpu_accel_mock_provider_dma_busy_count++;
 		delay_ms = cpu_accel_mock_provider_dma_busy_delay_ms;
@@ -2058,10 +2118,13 @@ static int cpu_accel_mock_reset(struct cpu_accel_device *dev)
 	(void)dev;
 	if (ret)
 		return ret;
-	if (READ_ONCE(cpu_accel_mock_provider_recovery))
+	if (READ_ONCE(cpu_accel_mock_provider_recovery)) {
+		if (READ_ONCE(cpu_accel_mock_provider_never_quiesce))
+			WRITE_ONCE(cpu_accel_mock_provider_dma_busy, false);
 		WRITE_ONCE(cpu_accel_mock_provider_recovery_order,
 			   cpu_accel_mock_provider_recovery_order |
 			   CPU_ACCEL_MOCK_RECOVERY_ORDER_RESET);
+	}
 	return 0;
 }
 

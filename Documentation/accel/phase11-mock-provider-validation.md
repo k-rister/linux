@@ -13,8 +13,8 @@ the focused compatibility regressions.
 This is not a claim that Phase 11 is complete. The full matrix in
 `phase11-device-dma-design.md` still requires physical VFIO/IOMMUFD
 integration, real IOMMU enforcement, MMIO exposure, physical-provider
-interrupt/quiesce/reset behavior, concurrent failure, active-dataplane behavior,
-and performance gates.
+interrupt/quiesce/reset behavior, active-dataplane behavior, and performance
+gates.
 
 ## Candidate
 
@@ -824,6 +824,49 @@ synthetic mock-provider reset-failure model. It does not exercise a physical
 provider reset, physical device state, real DMA, or a real dataplane, does not
 close `P11-FAULT-03`, any physical-device gate, or Phase 11 completion, and does
 not claim successful recovery from the injected provider failure.
+
+## Concurrent-failure follow-up
+
+The focused overlap case combines one worker escape, a synthetic busy interval,
+and injected DMA-unmap failure. The terminal path masks interrupts, begins
+quiesce, resets once, attempts DMA unmap once, then removes both MMIO mappings.
+The failed DMA mapping remains live and marked failed because provider unmap
+did not succeed; recovery is not reported as successful. The domain records one
+terminal `ERROR` result with `-EIO`, and both workers return to Linux.
+
+The mock provider exposes test-only reset and DMA-unmap attempt counters. The
+SMP harness combines `--smp-fail-worker`, `--mock-device-fail-unmap`, and
+`--mock-device-dma-busy-delay-ms`. The focused case requires one busy interval,
+three successful quiesce/unmap sequence steps, one reset attempt, one DMA-unmap
+attempt, recovery order `0x37`, a two-worker terminal domain, Linux mode, and a
+failed device with one DMA mapping and zero MMIO mappings.
+
+| Concurrent-failure artifact | SHA-256 |
+|---|---|
+| `cpu_accel.ko` | `d5b7fee7109a82789f09bbcdca57567a7bfddffe7576fa52db1b7d56e6736fe1` |
+| `test-uapi-contract` | `86d4e1de35c9ce04ae2d16b1527f3886025b208cdba9da5c83e899e719ab43a4` |
+| `test-uapi-lifecycle` | `f7885083e6e1fafa742280c5e10d8831a84509d0cef9d84989d463569ffb9089` |
+| `cpu-accel-testctl` | `ee34ebebe2f1be1fe751918a9d1219e8823ef54726b65c703be2290b089812a8` |
+
+| Concurrent-failure gate | Result |
+|---|---|
+| ABI contract | Pass at `2026-12-12T22:01:51Z` |
+| Lifecycle suite | Pass with target CPU 4 |
+| Focused worker and provider overlap | Pass with domain state `ERROR`, result `-EIO`, `busy_count=1`, `sequence=3`, order `0x37`, reset count delta 1, DMA-unmap count delta 1, two terminal workers, one escaped worker, one complete worker, and Linux mode |
+| Device cleanup and explicit failure | Pass with device state `FAILED`, result `-EIO`, one live DMA mapping retained as failed, and zero MMIO mappings |
+| Normal two-worker mock regression | Pass after the focused concurrent-failure run |
+| Module and parameter residue | Pass with refcount 0, empty `mock_provider_fail_op`, busy delay 0, never-quiet mode false, timeout 0, timeout count 0, recovery order 0, route CPU `-1`, active-event trigger 0, and event count 1; attempt counters are cumulative and are checked with deltas |
+| Dmesg residue | Pass with `cpu_accel` count 47 before and after; delta zero |
+
+Remote evidence is retained in
+`/root/accel-phase11-vfio-r3-7.3.0-accel-phase11-vfio-3/fault03-concurrent-r1/contract-final.log`,
+`.../fault03-concurrent-r1/lifecycle-final.log`, `.../fault03-concurrent-r1/focused-final.log`,
+and `.../fault03-concurrent-r1/normal-final.log`. `P11-FAULT-03` is closed for
+this synthetic mock-provider overlap model. It does not exercise physical
+concurrency, physical provider reset or unmap semantics, real DMA, or a real
+dataplane, does not close any physical-device or performance gate, does not
+claim Phase 11 completion, and does not claim successful recovery from the
+injected provider failure.
 
 ## Evidence
 

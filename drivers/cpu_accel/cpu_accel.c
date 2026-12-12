@@ -572,6 +572,8 @@ static u64 cpu_accel_mock_provider_quiesce_sequence;
 static bool cpu_accel_mock_provider_never_quiesce;
 static unsigned int cpu_accel_mock_provider_quiesce_timeout_ms = 100;
 static u64 cpu_accel_mock_provider_quiesce_timeout_count;
+static u64 cpu_accel_mock_provider_reset_count;
+static u64 cpu_accel_mock_provider_unmap_dma_count;
 static bool cpu_accel_mock_provider_recovery;
 static u32 cpu_accel_mock_provider_recovery_order;
 
@@ -637,6 +639,14 @@ module_param_named(mock_provider_quiesce_timeout_count,
 		   cpu_accel_mock_provider_quiesce_timeout_count, ullong, 0444);
 MODULE_PARM_DESC(mock_provider_quiesce_timeout_count,
 		 "test-only never-quiet provider timeout count");
+module_param_named(mock_provider_reset_count,
+		   cpu_accel_mock_provider_reset_count, ullong, 0444);
+MODULE_PARM_DESC(mock_provider_reset_count,
+		 "test-only mock-provider reset attempt count");
+module_param_named(mock_provider_unmap_dma_count,
+		   cpu_accel_mock_provider_unmap_dma_count, ullong, 0444);
+MODULE_PARM_DESC(mock_provider_unmap_dma_count,
+		 "test-only mock-provider DMA-unmap attempt count");
 module_param_named(mock_provider_recovery_order,
 		   cpu_accel_mock_provider_recovery_order, uint, 0444);
 MODULE_PARM_DESC(mock_provider_recovery_order,
@@ -1890,9 +1900,11 @@ static int cpu_accel_mock_map_dma(struct cpu_accel_device *dev,
 static int cpu_accel_mock_unmap_dma(struct cpu_accel_device *dev,
 				    const struct cpu_accel_device_mapping *mapping)
 {
-	int ret = cpu_accel_mock_fault("unmap_dma");
+	int ret;
 
 	(void)mapping;
+	cpu_accel_mock_provider_unmap_dma_count++;
+	ret = cpu_accel_mock_fault("unmap_dma");
 	if (ret)
 		return ret;
 	if (READ_ONCE(cpu_accel_mock_provider_dma_busy))
@@ -2120,9 +2132,11 @@ static int cpu_accel_mock_end_quiesce(struct cpu_accel_device *dev)
 
 static int cpu_accel_mock_reset(struct cpu_accel_device *dev)
 {
-	int ret = cpu_accel_mock_fault("reset");
+	int ret;
 
 	(void)dev;
+	cpu_accel_mock_provider_reset_count++;
+	ret = cpu_accel_mock_fault("reset");
 	if (ret)
 		return ret;
 	if (READ_ONCE(cpu_accel_mock_provider_recovery)) {

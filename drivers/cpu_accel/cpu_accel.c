@@ -1643,6 +1643,19 @@ static int cpu_accel_device_mappings_clear(struct cpu_accel_device *dev)
 	return result;
 }
 
+static int cpu_accel_device_failed(struct cpu_accel_device *dev, int result)
+{
+	int ret;
+
+	ret = cpu_accel_device_mappings_clear(dev);
+	if (ret)
+		result = ret;
+	dev->device.state = CPU_ACCEL_DEVICE_STATE_FAILED;
+	dev->device.result = result;
+	dev->device.terminal_ns = ktime_get_ns();
+	return result;
+}
+
 static int cpu_accel_device_fail_terminal(struct cpu_accel_device *dev,
 					  int result)
 {
@@ -1654,13 +1667,7 @@ static int cpu_accel_device_fail_terminal(struct cpu_accel_device *dev,
 		if (ret)
 			result = ret;
 	}
-	ret = cpu_accel_device_mappings_clear(dev);
-	if (ret)
-		result = ret;
-	dev->device.state = CPU_ACCEL_DEVICE_STATE_FAILED;
-	dev->device.result = result;
-	dev->device.terminal_ns = ktime_get_ns();
-	return result;
+	return cpu_accel_device_failed(dev, result);
 }
 
 static int cpu_accel_device_terminal(struct cpu_accel_device *dev, bool failed)
@@ -1694,7 +1701,7 @@ static int cpu_accel_device_terminal(struct cpu_accel_device *dev, bool failed)
 		if (dev->device.ops && dev->device.ops->reset) {
 			ret = dev->device.ops->reset(dev);
 			if (ret)
-				goto fail;
+				return cpu_accel_device_failed(dev, ret);
 		}
 	} else {
 		if (dev->device.ops && dev->device.ops->begin_quiesce) {

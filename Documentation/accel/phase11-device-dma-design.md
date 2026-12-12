@@ -351,12 +351,18 @@ the manager may close one descriptor after preparation, another descriptor may
 be transferred with `SCM_RIGHTS`, the domain may remain active after the
 manager closes its remaining reference, and release drops the provider-owned
 references. Physical interrupt routing and masking policy, real event delivery,
-the reset-failure and concurrent-failure gates, and all physical-device gates
-remain open. `P11-FAULT-01` is closed for the synthetic mock-provider timeout:
+the concurrent-failure gate, and all physical-device gates remain open.
+`P11-FAULT-01` is closed for the synthetic mock-provider timeout:
 forced recovery masks the never-quiet mock device, waits a bounded test-only
 interval, records `-ETIMEDOUT`, resets the provider, invalidates DMA and MMIO
 mappings, returns both workers to Linux, and leaves an explicit terminal
 `ERROR` result. This does not measure or validate a hardware timeout.
+`P11-FAULT-02` is closed for the synthetic mock-provider reset-failure model:
+when provider reset returns an error, failed-terminal cleanup invalidates DMA
+and MMIO mappings, records terminal `ERROR` with the provider result, returns
+both workers to Linux, and leaves the device explicitly failed rather than
+claiming successful recovery. This does not validate reset behavior on a
+physical provider.
 
 ## Implementation order
 

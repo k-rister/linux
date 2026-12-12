@@ -1489,6 +1489,7 @@ static void usage(FILE *stream, const char *program)
 		"      [--cpus CPU[,CPU...]] (multi-CPU user-oslat)\n"
 		"      [--mock-device] (attach mock device to SMP domain)\n"
 		"      [--mock-device-fail-unmap] (inject DMA unmap failure)\n"
+		"      [--mock-device-fail-reset] (inject provider reset failure)\n"
 		"      [--mock-device-dma-busy-delay-ms N] (test synthetic DMA quiesce ordering)\n"
 		"      [--mock-device-quiesce-timeout-ms N] (test never-quiet timeout)\n"
 		"      [--queue-capacity N] (power-of-two SPSC slots)\n"
@@ -3022,6 +3023,7 @@ static int run_smp_user_workload(const struct cpu_accel_config *requested,
 				 uint64_t join_delay_ms,
 				 bool mock_device,
 				 bool mock_device_fail_unmap,
+				 bool mock_device_fail_reset,
 				 unsigned int mock_device_dma_busy_delay_ms,
 				 unsigned int mock_device_quiesce_timeout_ms)
 {
@@ -3072,6 +3074,7 @@ static int run_smp_user_workload(const struct cpu_accel_config *requested,
 	bool expected_failure = fail_worker != UINT_MAX;
 	bool mmio_fault = mmio_fault_worker != UINT_MAX;
 	bool admission_failure = admission_fail_worker != UINT_MAX;
+	bool mock_reset_failure = mock_device_fail_reset;
 	bool mock_dma_quiesce = mock_device_dma_busy_delay_ms != 0 &&
 		!expected_failure;
 	bool mock_dma_recovery = mock_device_dma_busy_delay_ms != 0 &&
@@ -3095,14 +3098,16 @@ static int run_smp_user_workload(const struct cpu_accel_config *requested,
 		perror("get SMP workload region capabilities");
 		goto out_close;
 	}
-	if (mock_dma_quiesce || mock_dma_recovery) {
+	if (mock_dma_quiesce || mock_dma_recovery || mock_reset_failure) {
 		if (read_mock_provider_u64("mock_provider_dma_busy_count",
 					   &mock_dma_busy_count) ||
 		    read_mock_provider_u64("mock_provider_quiesce_sequence",
 					   &mock_quiesce_sequence)) {
-			perror("read SMP mock DMA quiesce counters");
+			perror("read SMP mock provider counters");
 			goto out_close;
 		}
+	}
+	if (mock_dma_quiesce || mock_dma_recovery) {
 		if (write_mock_provider_u64("mock_provider_dma_busy_delay_ms",
 					    mock_device_dma_busy_delay_ms)) {
 			perror("arm SMP mock synthetic DMA busy state");
@@ -3283,6 +3288,11 @@ static int run_smp_user_workload(const struct cpu_accel_config *requested,
 		if (mock_device_fail_unmap &&
 		    set_mock_provider_fail_op("unmap_dma")) {
 			perror("set SMP mock DMA unmap failure");
+			goto out_regions;
+		}
+		if (mock_device_fail_reset &&
+		    set_mock_provider_fail_op("reset")) {
+			perror("set SMP mock provider reset failure");
 			goto out_regions;
 		}
 	}
@@ -3605,7 +3615,8 @@ static int run_smp_user_workload(const struct cpu_accel_config *requested,
 		perror("get final SMP accelerator status");
 		ret = 1;
 	}
-	if ((mock_dma_quiesce || mock_dma_recovery || mock_quiesce_timeout) &&
+	if ((mock_dma_quiesce || mock_dma_recovery || mock_quiesce_timeout ||
+	     mock_reset_failure) &&
 	    (read_mock_provider_u64("mock_provider_dma_busy_count",
 				    &final_mock_dma_busy_count) ||
 	     read_mock_provider_u64("mock_provider_quiesce_sequence",
@@ -3644,6 +3655,13 @@ static int run_smp_user_workload(const struct cpu_accel_config *requested,
 			    device_status.dma_mapping_count ||
 			    device_status.mmio_mapping_count)
 				ret = 1;
+		} else if (mock_device_fail_reset) {
+			if (device_status.state !=
+			    CPU_ACCEL_DEVICE_STATE_FAILED ||
+			    device_status.result != -EIO ||
+			    device_status.dma_mapping_count ||
+			    device_status.mmio_mapping_count)
+				ret = 1;
 		} else if (device_status.state !=
 			   CPU_ACCEL_DEVICE_STATE_ATTACHED ||
 			   device_status.dma_mapping_count ||
@@ -3653,7 +3671,7 @@ static int run_smp_user_workload(const struct cpu_accel_config *requested,
 			ret = 1;
 		}
 		if (mmio_fault || admission_failure || mock_dma_recovery ||
-		    mock_quiesce_timeout) {
+		    mock_quiesce_timeout || mock_reset_failure) {
 			printf("final_mock_device state=%u dma_mapping_count=%u\n",
 			       device_status.state,
 			       device_status.dma_mapping_count);
@@ -3792,8 +3810,44 @@ static int run_smp_user_workload(const struct cpu_accel_config *requested,
 		       (unsigned long long)timeout_count_delta,
 		       (unsigned long long)final_mock_recovery_order);
 	}
+	if (mock_reset_failure) {
+		uint64_t quiesce_sequence_delta;
+		bool counter_valid =
+			final_mock_quiesce_sequence >= mock_quiesce_sequence;
+
+		if (counter_valid) {
+			quiesce_sequence_delta =
+				final_mock_quiesce_sequence - mock_quiesce_sequence;
+		} else {
+			quiesce_sequence_delta = 0;
+			ret = 1;
+		}
+		if (quiesce_sequence_delta != 4 ||
+		    domain_status.state != CPU_ACCEL_STATE_ERROR ||
+		    domain_status.result != -EIO ||
+		    domain_status.terminal_workers != cpu_count ||
+		    handle.shared->mode != CPU_ACCEL_MODE_LINUX) {
+			fprintf(stderr,
+				"SMP mock provider reset failure failed\n");
+			ret = 1;
+		}
+		for (unsigned int index = 0; index < cpu_count; index++) {
+			if (worker_shared[index]->mode != CPU_ACCEL_MODE_LINUX)
+				ret = 1;
+		}
+		printf("mock_reset_failure domain_state=%u domain_result=%d\n",
+		       domain_status.state, domain_status.result);
+		printf("mock_reset_failure sequence=%llu terminal_workers=%u\n",
+		       (unsigned long long)quiesce_sequence_delta,
+		       domain_status.terminal_workers);
+	}
 	if (expected_failure && !mock_quiesce_timeout) {
-		if (domain_status.state != CPU_ACCEL_STATE_ESCAPED ||
+		__u32 expected_state = mock_reset_failure ?
+			CPU_ACCEL_STATE_ERROR : CPU_ACCEL_STATE_ESCAPED;
+		int expected_result = mock_reset_failure ? -EIO : 0;
+
+		if (domain_status.state != expected_state ||
+		    domain_status.result != expected_result ||
 		    domain_status.terminal_workers != cpu_count ||
 		    handle.shared->mode != CPU_ACCEL_MODE_LINUX)
 			ret = 1;
@@ -3842,8 +3896,13 @@ out_stop:
 		else
 			ret = 1;
 	} else if (expected_failure) {
+		__u32 expected_state = mock_reset_failure ?
+			CPU_ACCEL_STATE_ERROR : CPU_ACCEL_STATE_ESCAPED;
+		int expected_result = mock_reset_failure ? -EIO : 0;
+
 		if (cpu_accel_domain_status(&handle, &domain_status) == 0 &&
-		    domain_status.state == CPU_ACCEL_STATE_ESCAPED &&
+		    domain_status.state == expected_state &&
+		    domain_status.result == expected_result &&
 		    domain_status.terminal_workers == cpu_count &&
 		    handle.shared->mode == CPU_ACCEL_MODE_LINUX && !ret)
 			ret = 0;
@@ -3851,9 +3910,9 @@ out_stop:
 			ret = 1;
 	}
 out_domain:
-	if (mock_device_fail_unmap &&
+	if ((mock_device_fail_unmap || mock_device_fail_reset) &&
 	    set_mock_provider_fail_op(NULL)) {
-		perror("clear SMP mock DMA unmap failure");
+		perror("clear SMP mock provider failure");
 		ret = 1;
 	}
 	if ((mock_dma_quiesce || mock_dma_recovery) &&
@@ -4124,6 +4183,7 @@ static int run_workload(const char *program, int argc, char **argv)
 	bool cpu_selected = false;
 	bool mock_device = false;
 	bool mock_device_fail_unmap = false;
+	bool mock_device_fail_reset = false;
 	unsigned int mock_device_dma_busy_delay_ms = 0;
 	unsigned int mock_device_quiesce_timeout_ms = 0;
 	int persistent = 0;
@@ -4205,6 +4265,10 @@ static int run_workload(const char *program, int argc, char **argv)
 		} else if (!strcmp(argv[index], "--mock-device-fail-unmap")) {
 			mock_device = true;
 			mock_device_fail_unmap = true;
+		} else if (!strcmp(argv[index],
+				   "--mock-device-fail-reset")) {
+			mock_device = true;
+			mock_device_fail_reset = true;
 		} else if (!strcmp(argv[index],
 				   "--mock-device-dma-busy-delay-ms") &&
 			   index + 1 < argc) {
@@ -4342,7 +4406,8 @@ static int run_workload(const char *program, int argc, char **argv)
 			return 2;
 		}
 		if (smp_mmio_fault_worker != UINT_MAX &&
-		    (!mock_device || mock_device_fail_unmap || smp_fail_worker != UINT_MAX ||
+		    (!mock_device || mock_device_fail_unmap ||
+		     mock_device_fail_reset || smp_fail_worker != UINT_MAX ||
 		     config.workload != CPU_ACCEL_WORKLOAD_USER_OSLAT ||
 		     smp_cpu_count < 2 ||
 		     smp_mmio_fault_worker >= smp_cpu_count)) {
@@ -4353,6 +4418,7 @@ static int run_workload(const char *program, int argc, char **argv)
 		}
 		if (smp_admission_fail_worker != UINT_MAX &&
 		    (!mock_device || mock_device_fail_unmap ||
+		     mock_device_fail_reset ||
 		     smp_fail_worker != UINT_MAX || smp_mmio_fault_worker != UINT_MAX ||
 		     config.workload != CPU_ACCEL_WORKLOAD_USER_OSLAT ||
 		     smp_cpu_count < 2 ||
@@ -4362,8 +4428,23 @@ static int run_workload(const char *program, int argc, char **argv)
 				program);
 			return 2;
 		}
+		if (mock_device_fail_reset &&
+		    (!mock_device || mock_device_fail_unmap ||
+		     mock_device_dma_busy_delay_ms ||
+		     mock_device_quiesce_timeout_ms ||
+		     smp_fail_worker == UINT_MAX ||
+		     smp_mmio_fault_worker != UINT_MAX ||
+		     smp_admission_fail_worker != UINT_MAX ||
+		     config.workload != CPU_ACCEL_WORKLOAD_USER_OSLAT ||
+		     smp_cpu_count != 2)) {
+			fprintf(stderr,
+				"%s: --mock-device-fail-reset requires a failed two-CPU user-oslat mock-MMIO domain\n",
+				program);
+			return 2;
+		}
 		if (mock_device_dma_busy_delay_ms &&
 		    (!mock_device || mock_device_fail_unmap ||
+		     mock_device_fail_reset ||
 		     smp_mmio_fault_worker != UINT_MAX ||
 		     smp_admission_fail_worker != UINT_MAX ||
 		     config.workload != CPU_ACCEL_WORKLOAD_USER_OSLAT ||
@@ -4375,6 +4456,7 @@ static int run_workload(const char *program, int argc, char **argv)
 		}
 		if (mock_device_quiesce_timeout_ms &&
 		    (!mock_device || mock_device_fail_unmap ||
+		     mock_device_fail_reset ||
 		     mock_device_dma_busy_delay_ms ||
 		     smp_fail_worker == UINT_MAX ||
 		     smp_mmio_fault_worker != UINT_MAX ||
@@ -4395,6 +4477,7 @@ static int run_workload(const char *program, int argc, char **argv)
 					     smp_join_delay_ms,
 					     mock_device,
 					     mock_device_fail_unmap,
+					     mock_device_fail_reset,
 					     mock_device_dma_busy_delay_ms,
 					     mock_device_quiesce_timeout_ms);
 	}

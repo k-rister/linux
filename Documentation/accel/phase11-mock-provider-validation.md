@@ -12,8 +12,9 @@ the focused compatibility regressions.
 
 This is not a claim that Phase 11 is complete. The full matrix in
 `phase11-device-dma-design.md` still requires physical VFIO/IOMMUFD
-integration, real IOMMU enforcement, MMIO exposure, interrupt/quiesce/reset
-lifecycle faults, active-dataplane behavior, and performance gates.
+integration, real IOMMU enforcement, MMIO exposure, physical-provider
+interrupt/quiesce/reset behavior, concurrent failure, active-dataplane behavior,
+and performance gates.
 
 ## Candidate
 
@@ -784,6 +785,45 @@ and `focused-final.log`. `P11-FAULT-01` is closed for this synthetic
 mock-provider timeout model. The bounded interval is supplied by a test
 parameter, not hardware, and does not close `P11-FAULT-02`, `P11-FAULT-03`, any
 physical-device gate, or Phase 11 completion.
+
+## Reset-failure follow-up
+
+Forced recovery now treats a provider reset error as terminal without skipping
+mapping invalidation. The failed device path attempts reset only once, clears
+live DMA and MMIO mappings, records the provider result, and marks the device
+`FAILED`. The domain propagates that result as terminal `ERROR`; it does not
+report recovery as successful.
+
+The SMP harness exposes `--mock-device-fail-reset`. The focused case requires a
+two-CPU user-OSLAT mock-MMIO domain, one worker escape, and reset failure. It
+requires four quiesce/unmap sequence steps, a terminal two-worker domain with
+result `-EIO`, Linux-mode workers, and a failed device with zero mappings.
+
+| Reset-failure artifact | SHA-256 |
+|---|---|
+| `cpu_accel.ko` | `a59bd0bf73f2acbce674e3eee92d6783fb62f2750a80290d429365ec27c3bda5` |
+| `test-uapi-contract` | `86d4e1de35c9ce04ae2d16b1527f3886025b208cdba9da5c83e899e719ab43a4` |
+| `test-uapi-lifecycle` | `f7885083e6e1fafa742280c5e10d8831a84509d0cef9d84989d463569ffb9089` |
+| `cpu-accel-testctl` | `0623d96c7fe9913a982b8451847b59f223f941e730a601515a6eb60d4b6aac9f` |
+
+| Reset-failure gate | Result |
+|---|---|
+| ABI contract | Pass at `2026-12-12T20:01:05Z` |
+| Lifecycle suite | Pass with target CPU 4 |
+| Focused provider reset failure | Pass with domain state `ERROR`, result `-EIO`, `sequence=4`, two terminal workers, one escaped worker, one complete worker, and Linux mode |
+| Device cleanup | Pass with device state `FAILED`, result `-EIO`, zero DMA mappings, and zero MMIO mappings |
+| Normal two-worker mock regression | Pass after the focused reset-failure run |
+| Module and parameter residue | Pass with refcount 0, empty `mock_provider_fail_op`, busy delay 0, never-quiet mode false, timeout 0, timeout count 0, recovery order 0, route CPU `-1`, active-event trigger 0, and event count 1 |
+| Dmesg residue | Pass with `cpu_accel` count 47 before and after; delta zero |
+
+Remote evidence is retained in
+`/root/accel-phase11-vfio-r3-7.3.0-accel-phase11-vfio-3/fault02-reset-r1/contract-final.log`,
+`.../fault02-reset-r1/lifecycle-final.log`, `.../fault02-reset-r1/focused-final.log`,
+and `.../fault02-reset-r1/normal-final.log`. `P11-FAULT-02` is closed for this
+synthetic mock-provider reset-failure model. It does not exercise a physical
+provider reset, physical device state, real DMA, or a real dataplane, does not
+close `P11-FAULT-03`, any physical-device gate, or Phase 11 completion, and does
+not claim successful recovery from the injected provider failure.
 
 ## Evidence
 

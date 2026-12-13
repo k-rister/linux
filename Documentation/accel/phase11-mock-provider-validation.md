@@ -868,6 +868,65 @@ dataplane, does not close any physical-device or performance gate, does not
 claim Phase 11 completion, and does not claim successful recovery from the
 injected provider failure.
 
+## Performance-baseline harness
+
+`cpu-accel-testctl` adds `--mock-device-perf`. It is restricted to a healthy,
+exactly four-CPU `user-oslat` domain and cannot be combined with failure,
+MMIO-fault, admission-fault, quiesce-delay, timeout, reset-failure, or
+unmap-failure modes.
+
+The performance profile attaches the mock device, creates one DMA mapping,
+creates four per-worker MMIO mappings, and verifies their prepared counts only
+before domain activation. After the four sealed workers are running, the manager
+issues no device ioctl. Each worker performs the fixed-width MMIO value check
+and then enters the tight `user-oslat` loop. Device status is checked again
+only after the workers stop and the control path removes every mapping.
+
+`test-phase11-perf-gate.sh` runs the profile and requires:
+
+- exactly four distinct, online, non-CPU0 workers and four successful worker
+  records;
+- one live DMA mapping and four live MMIO mappings before activation, followed
+  by zero mappings after cleanup;
+- zero context switches, migrations, owner IRQs, and user escapes in every
+  worker;
+- a valid architecture IRQ counter and a p99 tail no greater than
+  `CPU_ACCEL_PHASE11_P99_THRESHOLD_NS`, defaulting to the Phase 10 declared
+  review threshold of 64 ns; and
+- unchanged synthetic-active-event trigger, routing-admission, and event-count
+  state.
+
+| Performance-harness gate | Result |
+|---|---|
+| `cpu-accel-testctl` build | Pass |
+| `test-phase11-perf-gate.sh` shell syntax | Pass |
+| `git diff --check` and strict diff checkpatch | Pass with 0 errors, 0 warnings, and 0 checks |
+| CLI mode validation | Pass: a two-CPU request returns status 2 and explains that performance mode requires four CPUs |
+| Simon four-CPU runtime | Pass at `2026-12-13T02:05:12Z` |
+| Mapping lifecycle | Pass with `PREPARED`, one DMA mapping, and four MMIO mappings before activation; `ATTACHED` with zero mappings after cleanup |
+| Four-worker latency | Pass with p99 32 ns and maxima 120, 220, 210, and 240 ns on CPUs 5, 7, 9, and 11 against the 64 ns threshold |
+| Active-path hygiene | Pass with zero context switches, migrations, owner IRQs, and user escapes in all four workers; synthetic event-count state did not change |
+| Module and log residue | Pass with refcount 0, active-event trigger 0, route CPU `-1`, event count 1, and 47 `cpu_accel` dmesg lines before and after |
+
+The runtime used Simon kernel `7.3.0-accel-phase11-vfio-3`, CPUs 5, 7, 9,
+and 11, a 60-second duration, a 1000 us period, and
+`CPU_ACCEL_PHASE11_P99_THRESHOLD_NS=64`. The invocation pinned the control
+process to housekeeping CPUs 0–3.
+
+| Performance-baseline artifact | SHA-256 |
+|---|---|
+| `cpu_accel.ko` | `77a8a65a1a0a67fc828a7389f9553489a10fb368188a047d1f81245b21500934` |
+| `cpu-accel-testctl` | `46750bebdd665583a2046c01b4a00cabdb70f4865e17bf198f934ae9c7e8051f` |
+| `test-phase11-perf-gate.sh` | `a997b16367cd9ccd7d258fa3a335866ebf376249c09cdf37489a947f5292858a` |
+| `run-final.log` | `e3bc38f8ef37ce1aaa324a5fe627cc5e6a0822dc85fed43b40463c236b00b884` |
+
+Remote evidence is retained at
+`/root/accel-phase11-vfio-r3-7.3.0-accel-phase11-vfio-3/perf01-baseline-r1/run-final.log`.
+`P11-PERF-01` is closed for the mock-device baseline. It does not exercise a
+physical BAR, physical DMA transaction, physical interrupt, or hardware
+dataplane, and does not close `P11-PERF-02`, `P11-PERF-03`, any physical-device
+gate, or Phase 11 completion.
+
 ## Evidence
 
 Canonical remote evidence is retained under `/root/accel-phase11`:

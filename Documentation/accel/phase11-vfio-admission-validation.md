@@ -7,13 +7,13 @@ test for the ABI 26 cpu-accel provider and the follow-on negative-state
 validation. It covers the AMD Starship/Matisse dummy function, VFIO
 device-cdev acquisition, IOMMUFD binding, provider attachment,
 zero-capability reporting, detachment, descriptor and context rejection, and
-duplicate-attachment rejection. It also verifies the singleton-manager
-exclusivity gate.
+duplicate-attachment rejection. It also verifies unsupported-device rejection,
+the singleton-manager exclusivity gate, and a reversible current-boot
+repeatability run.
 
 This is not a claim that Phase 11 is complete. The full matrix in
-`phase11-vfio-iommufd-adapter-design.md` still requires the optional
-wrong-cdev case, real DMA and MMIO behavior, interrupts, quiesce/reset
-faults, and an active dataplane.
+`phase11-vfio-iommufd-adapter-design.md` still requires real DMA and MMIO
+behavior, interrupts, quiesce/reset faults, and an active dataplane.
 
 ## Candidate
 
@@ -102,9 +102,9 @@ for the remaining tests.
 | Harness output `ADMISSION_WRONG_CDEV=PASS` | Pass |
 | Harness output `ADMISSION_NEGATIVE=PASS` | Pass |
 
-The optional wrong-cdev path was not exercised because no second isolated
-VFIO device was selected. That matrix row remains open. Canonical remote
-evidence is retained at:
+The unsupported-device path used AMD `1022:1485` at `0000:2a:00.0` as the
+wrong device cdev and restored that endpoint to its original unbound state.
+Canonical remote evidence is retained at:
 
 - `/root/accel-phase11-vfio-r3-7.3.0-accel-phase11-vfio-3/results-negative-r3.log`
   (`db560f8c8f9df478846ef9d511ca17e955d76ee1991fd257e2f78663d2aafe2b`)
@@ -112,6 +112,34 @@ evidence is retained at:
   (`feab7843093966efb6dd68fc0b714d2de8ffc8e28eef08312cf37faf9dabb455`)
 - `/root/accel-phase11-vfio-r3-7.3.0-accel-phase11-vfio-3/results-wrong-cdev-r3.log`
   (`acfafe37d35af1d0f4bd92cf1da1f126eaef0bd9d2a332569081118adaa1de7b`)
+
+## Current-boot repeatability
+
+On 2026-12-13, Simon was still running the original
+`7.3.0-accel-phase11-vfio-3` kernel and the documented artifact hashes. The
+run began with the AMD `1022:148a` function unbound, driver override clear,
+no VFIO nodes, and `cpu_accel` refcount zero.
+
+The reversible procedure set the driver override to `vfio-pci`, bound
+`0000:2e:00.0`, acquired `/dev/vfio/30` and
+`/dev/vfio/devices/vfio0`, and ran the expanded harness. It then unbound the
+function, cleared the driver override, and rechecked the final state.
+
+| Current-boot gate | Result |
+|---|---|
+| `CPU_ACCEL_REFCNT_BEFORE_TEST=0` and `CPU_ACCEL_REFCNT_AFTER_TEST=0` | Pass |
+| `ADMISSION_EXCLUSIVE=PASS` and `ADMISSION_NEGATIVE=PASS` | Pass |
+| Post-run driver returned to `none` and override to `(null)` | Pass |
+| `/dev/vfio/30` and `/dev/vfio/devices/vfio0` removed | Pass |
+| Post-run `cpu_accel` refcount zero | Pass |
+| No new `vfio-pci 0000:2e:00.0` or `cpu_accel` reset, error, or failure message | Pass |
+
+Canonical remote evidence is retained at
+`/root/accel-phase11-vfio-r3-7.3.0-accel-phase11-vfio-3/results-current-boot-r4.log`
+(`512f95e228611618149b617be0d007d398ed5533592a5d99489f73b7f9d43ce1`). This
+repeatability check closes only the descriptor/context/exclusivity subset for
+the current boot; it does not add a DMA, MMIO, interrupt, reset, active
+dataplane, or full-device claim.
 
 ## Local validation
 

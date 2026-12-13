@@ -167,6 +167,13 @@ network-class hardware before any binding operation. Neither result is a
 generic preflight pass, active MMIO/DMA evidence, or a full-device-runtime
 result.
 
+Simon's current inventory has no suitable full-device candidate. The reserved
+SPP functions have no memory BAR, and one also shares an IOMMU group with
+multiple functions. The CCP function has a BAR, MSI-X, and FLR but is already
+owned by the production cryptographic-coprocessor driver. The on-board audio
+function has a BAR but no reset method and is in use. A dedicated test
+function must therefore be installed or selected before full-device work.
+
 ### Admission-only AMD dummy-function profile
 
 The first executable profile is intentionally narrower than the target

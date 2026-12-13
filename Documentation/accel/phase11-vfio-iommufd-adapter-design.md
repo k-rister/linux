@@ -147,6 +147,26 @@ The initial candidate should be a dedicated PCI test function with a
 documented DMA scratchpad and poll-only mailbox. A production NIC must not be
 used for the first adapter even if its VFIO driver can be opened.
 
+`tools/cpu_accel/test-vfio-endpoint-preflight.sh` provides a read-only generic
+safety check for a future candidate. The operator must declare the exact
+`CPU_ACCEL_ENDPOINT_IDS` vendor/device profile in canonical lowercase hex
+format, such as `8086:1563`. The script verifies that the
+declared function is not in an excluded boot, network, display, bridge, or
+serial-bus class, occupies a single-device IOMMU group, is bound to
+`vfio-pci`, has a page-aligned memory BAR of the requested size, has no MSI
+IRQs unless MSI/MSI-X masking is available, and exposes a reset method. It
+does not validate device-specific mailbox, scratchpad, DMA, quiesce, reset
+semantics, or the absence of a production service; those remain requirements
+of the profile implementation and its evidence.
+
+The current physical validation is intentionally limited to negative cases.
+Simon's AMD dummy function binds to `vfio-pci` and is rejected for having no
+page-aligned memory BAR; its driver state is restored afterward. The X550
+function with identity `8086:1563` remains bound to `ixgbe` and is rejected as
+network-class hardware before any binding operation. Neither result is a
+generic preflight pass, active MMIO/DMA evidence, or a full-device-runtime
+result.
+
 ### Admission-only AMD dummy-function profile
 
 The first executable profile is intentionally narrower than the target

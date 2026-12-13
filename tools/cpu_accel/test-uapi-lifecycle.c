@@ -50,6 +50,30 @@ static void expect_ioctl_failure(const char *message, int result,
 	}
 }
 
+static bool selected_abi_supports_device_tests(void)
+{
+	struct cpu_accel_handle handle;
+	bool supported;
+
+	if (cpu_accel_open(&handle) < 0)
+		fail("open device ABI test probe");
+	supported = handle.shared->abi_version >=
+		    CPU_ACCEL_ABI_DEVICE_VERSION;
+	cpu_accel_close(&handle);
+	return supported;
+}
+
+static void pin_lifecycle_controller(void)
+{
+	cpu_set_t controller_affinity;
+
+	CPU_ZERO(&controller_affinity);
+	CPU_SET(0, &controller_affinity);
+	if (sched_setaffinity(0, sizeof(controller_affinity),
+			      &controller_affinity) < 0)
+		fail("pin lifecycle controller to Linux CPU 0");
+}
+
 static void set_activation_fail_worker(uint32_t worker_index)
 {
 	const char *path =
@@ -579,7 +603,11 @@ static void test_device_descriptor_lifecycle(unsigned int cpu)
 	    device_status.dma_mapping_count ||
 	    device_status.mmio_mapping_count) {
 		fprintf(stderr,
-			"descriptor lifecycle device did not stay active\n");
+			"descriptor lifecycle device did not stay active: state=%u dma=%u mmio=%u result=%d\n",
+			device_status.state,
+			device_status.dma_mapping_count,
+			device_status.mmio_mapping_count,
+			device_status.result);
 		exit(1);
 	}
 
@@ -1445,6 +1473,7 @@ int main(int argc, char **argv)
 	unsigned int cpu = test_target_cpu();
 	unsigned int smp_cpus[CPU_ACCEL_MAX_WORKERS];
 	unsigned int smp_cpu_count;
+	bool device_abi;
 
 	if (argc == 4 && !strcmp(argv[1], "--cpu-accel-exec-child")) {
 		struct cpu_accel_handle handle;
@@ -1467,17 +1496,21 @@ int main(int argc, char **argv)
 		fprintf(stderr, "unexpected arguments\n");
 		return 1;
 	}
-	test_device_reset();
-	test_device_manager_death();
-	test_device_descriptor_lifecycle(cpu);
-	test_device_domain_lifecycle(cpu);
-	test_device_mmio_unmap_failure(cpu);
-	test_device_interrupt_route_failure(cpu);
-	test_device_active_event(cpu);
-	test_device_activation_failure(cpu);
-	test_device_terminal_failure(cpu, "begin_quiesce");
-	test_device_terminal_failure(cpu, "end_quiesce");
-	test_device_reset_failure(cpu);
+	pin_lifecycle_controller();
+	device_abi = selected_abi_supports_device_tests();
+	if (device_abi) {
+		test_device_reset();
+		test_device_manager_death();
+		test_device_descriptor_lifecycle(cpu);
+		test_device_domain_lifecycle(cpu);
+		test_device_mmio_unmap_failure(cpu);
+		test_device_interrupt_route_failure(cpu);
+		test_device_active_event(cpu);
+		test_device_activation_failure(cpu);
+		test_device_terminal_failure(cpu, "begin_quiesce");
+		test_device_terminal_failure(cpu, "end_quiesce");
+		test_device_reset_failure(cpu);
+	}
 	smp_cpu_count = parse_smp_cpus(smp_cpus);
 	if (smp_cpu_count) {
 		test_smp_activation_rollback(smp_cpus, smp_cpu_count);

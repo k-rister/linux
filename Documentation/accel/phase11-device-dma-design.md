@@ -9,8 +9,9 @@ Branch: `codex/accelerator-v7.3-rebase`
 	duplicate-pair rejection, contained out-of-range provider-page faults,
 	test-only synthetic busy-quiesce ordering, manager-death cleanup, and mock
 	descriptor lifetime ownership, plus a bounded synthetic never-quiet
-	provider timeout and a passing four-CPU mock-device performance baseline;
-	no physical-device runtime is claimed
+	provider timeout, a passing four-CPU mock-device performance baseline, and
+	passing Phase 9 and Phase 10 regression gates; no physical-device runtime
+	is claimed
 
 ## Objective
 
@@ -371,6 +372,10 @@ records one terminal `ERROR` with the provider result, one reset, one DMA-unmap
 attempt, and the observed mask/quiesce/reset/MMIO order, while retaining the
 failed DMA mapping explicitly and removing both MMIO mappings. This does not
 validate concurrent failure behavior of a physical provider.
+`P11-REG-01` is closed for the current branch: the ABI-aware legacy lifecycle
+path passes the Phase 9 gate at ABI 24, and the controller-pinned lifecycle
+harness passes the Phase 10 SMP gate. This regression evidence does not close
+any physical-device gate.
 
 ## Implementation order
 

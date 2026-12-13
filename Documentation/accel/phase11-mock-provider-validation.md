@@ -927,6 +927,40 @@ physical BAR, physical DMA transaction, physical interrupt, or hardware
 dataplane, and does not close `P11-PERF-02`, `P11-PERF-03`, any physical-device
 gate, or Phase 11 completion.
 
+## Regression gates
+
+`test-uapi-lifecycle` now asks the selected ABI whether device commands are
+available before entering the ABI 26 device-test sequence. ABI 24 therefore
+retains manager-crash, descriptor, `execve`, and fork coverage without issuing
+device commands. The lifecycle controller is also pinned to Linux CPU 0, so the
+controller cannot be scheduled onto a target CPU that domain admission rejects.
+
+| Regression-harness gate | Result |
+|---|---|
+| `test-uapi-lifecycle` build | Pass |
+| `git diff --check` and strict diff checkpatch | Pass with 0 errors, 0 warnings, and 0 checks |
+| Simon Phase 9 freeze gate | Pass at `2026-12-13T14:12:12Z` with ABI 24 selected |
+| Simon Phase 10 SMP gate | Pass at `2026-12-13T14:12:01Z` with target CPUs 5 and 7 |
+| Post-run residue | Pass with state `IDLE`, mode Linux, module refcount 0, and 47 `cpu_accel` dmesg lines before and after |
+
+| Regression artifact | SHA-256 |
+|---|---|
+| `cpu_accel.ko` | `77a8a65a1a0a67fc828a7389f9553489a10fb368188a047d1f81245b21500934` |
+| `cpu-accel-testctl` | `46750bebdd665583a2046c01b4a00cabdb70f4865e17bf198f934ae9c7e8051f` |
+| `test-uapi-lifecycle` | `a1d15a1b6d48d2c40fc316cce686519605c28b2559829d9c3dca3edb68b1e8e0` |
+| `test-phase9-freeze-gate.sh` | `ddfce44925909fe436b0de13d581f25e5bd6a4e9dd0d69e39c0418ab47ec1c1f` |
+| `test-phase10-smp-gate.sh` | `5f83f5570c0a925252cb6e76f7272d04432aeb05765a3978f4cb05a78103e659` |
+| `phase9-r4.log` | `b3dc6093d6e8a7d10a9f8177a85cc36bc3c73f43f1f3ac324229d644905da399` |
+| `phase10-r4.log` | `87e83e0070a6766d8ca694a796824b0a1a9dc3d2ba646dd3b52e6aa86252cc15` |
+
+Remote evidence is retained at
+`/root/accel-phase11-vfio-r3-7.3.0-accel-phase11-vfio-3/reg01-72a1669-r1/phase9-r4.log`
+and
+`.../reg01-72a1669-r1/phase10-r4.log`.
+`P11-REG-01` is closed for this branch. The regression result does not exercise
+a physical provider or physical dataplane and does not close any
+physical-device gate or Phase 11 completion.
+
 ## Evidence
 
 Canonical remote evidence is retained under `/root/accel-phase11`:

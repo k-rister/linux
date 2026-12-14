@@ -126,6 +126,11 @@ It does not prove that the bitstream exists, is reproducible, or satisfies the
 recorded identity. Those require the actual build artifacts and hardware
 validation.
 
+The first control-core implementation is under `tools/cpu_accel/ac701/`. It is
+intended to be connected to the AC701 PCIe hard-IP wrapper after the board
+arrives; the current source does not yet instantiate that wrapper or produce a
+bitstream.
+
 ## Build acceptance gates
 
 A build is accepted only when:

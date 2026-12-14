@@ -155,6 +155,9 @@ test-ac701-endpoint-manifest:
 	  --schema ./ac701-endpoint-manifest.schema.json \
 	  --manifest ./ac701-endpoint-manifest.example.json
 
+test-ac701-endpoint-core-model:
+	python3 ./ac701/test_ac701_endpoint_core_model.py
+
 test-uapi-sdk-fallback: test-uapi-sdk-fallback.o libcpu_accel.o
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
@@ -231,4 +234,5 @@ clean:
 	test-rcu-nocb-admission \
 	test-rcu-callback-routing test-vfio-endpoint-preflight \
 	test-ac701-endpoint-manifest \
+	test-ac701-endpoint-core-model \
 	rcu-probe stop-machine-probe

@@ -71,6 +71,11 @@ The reproducible build, artifact, and manifest requirements are defined in
 example are in `tools/cpu_accel/ac701-endpoint-manifest.schema.json` and
 `tools/cpu_accel/ac701-endpoint-manifest.example.json`.
 
+The first synthesizable control core and its golden-model tests are under
+`tools/cpu_accel/ac701/`. This core implements the register protocol and
+bounded command sequencing, but it is not yet the complete PCIe endpoint or
+the final bitstream.
+
 ## Minimal FPGA function contract
 
 The first image exposes one 4-KiB BAR. All registers are 32-bit and little

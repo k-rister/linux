@@ -150,14 +150,17 @@ used for the first adapter even if its VFIO driver can be opened.
 `tools/cpu_accel/test-vfio-endpoint-preflight.sh` provides a read-only generic
 safety check for a future candidate. The operator must declare the exact
 `CPU_ACCEL_ENDPOINT_IDS` vendor/device profile in canonical lowercase hex
-format, such as `8086:1563`. The script verifies that the
+format, such as `8086:1563`, and may also require the exact subsystem
+identity with `CPU_ACCEL_ENDPOINT_SUBSYSTEM_IDS` and exact class with
+`CPU_ACCEL_ENDPOINT_CLASS`. The script verifies that the
 declared function is not in an excluded boot, network, display, bridge, or
 serial-bus class, occupies a single-device IOMMU group, is bound to
 `vfio-pci`, has a page-aligned memory BAR of the requested size, has no MSI
-IRQs unless MSI/MSI-X masking is available, and exposes a reset method. It
-does not validate device-specific mailbox, scratchpad, DMA, quiesce, reset
-semantics, or the absence of a production service; those remain requirements
-of the profile implementation and its evidence.
+IRQs unless MSI/MSI-X masking is available, advertises no SR-IOV virtual
+functions, and exposes a reset method. It does not validate device-specific
+mailbox, scratchpad, DMA, quiesce, reset semantics, or the absence of a
+production service; those remain requirements of the profile implementation
+and its evidence.
 
 The current physical validation is intentionally limited to negative cases.
 Simon's AMD dummy function binds to `vfio-pci` and is rejected for having no
@@ -173,6 +176,13 @@ multiple functions. The CCP function has a BAR, MSI-X, and FLR but is already
 owned by the production cryptographic-coprocessor driver. The on-board audio
 function has a BAR but no reset method and is in use. A dedicated test
 function must therefore be installed or selected before full-device work.
+
+An AMD/Xilinx AC701 has been ordered as the first dedicated full-device
+endpoint. It is a programmable FPGA board, so its usable PCIe identity is
+defined by a custom image rather than assumed from a board database. The
+preparation contract, minimal register map, and hardware validation matrix
+are recorded in `phase11-ac701-endpoint-plan.md`. No AC701 image has been
+programmed or validated yet.
 
 ### Admission-only AMD dummy-function profile
 

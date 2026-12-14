@@ -4,8 +4,12 @@
 set -eu
 
 expected_ids=${CPU_ACCEL_ENDPOINT_IDS:-}
+expected_subsystem_ids=${CPU_ACCEL_ENDPOINT_SUBSYSTEM_IDS:-}
+expected_class=${CPU_ACCEL_ENDPOINT_CLASS:-}
 min_bar_bytes=${CPU_ACCEL_ENDPOINT_MIN_BAR_BYTES:-4096}
 vfio_cdev=${CPU_ACCEL_VFIO_CDEV:-}
+sysfs_root=${CPU_ACCEL_SYSFS_ROOT:-/sys}
+devfs_root=${CPU_ACCEL_DEVFS_ROOT:-/dev}
 
 fail()
 {
@@ -30,6 +34,20 @@ esac
 case "$min_bar_bytes" in
 *[!0-9]*|0) fail "minimum BAR size must be a positive integer" ;;
 esac
+case "$expected_subsystem_ids" in
+'') ;;
+[0-9a-f][0-9a-f][0-9a-f][0-9a-f]:[0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
+*)
+	fail "CPU_ACCEL_ENDPOINT_SUBSYSTEM_IDS must use the vendor:device format or be empty"
+	;;
+esac
+case "$expected_class" in
+'') ;;
+[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
+*)
+	fail "CPU_ACCEL_ENDPOINT_CLASS must use six lowercase hex digits or be empty"
+	;;
+esac
 printf '%s\n' "$pci" | grep -Eq \
 	'^[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]$' || \
 	fail "invalid PCI address: $pci"
@@ -39,7 +57,7 @@ for required_command in cat grep lspci readlink; do
 		fail "required command is unavailable: $required_command"
 done
 
-device=/sys/bus/pci/devices/$pci
+device=$sysfs_root/bus/pci/devices/$pci
 [ -d "$device" ] || fail "PCI device is unavailable: $pci"
 [ -L "$device/iommu_group" ] || fail "PCI device has no IOMMU group"
 
@@ -48,8 +66,23 @@ device_id=$(cat "$device/device")
 class=$(cat "$device/class")
 vendor=${vendor#0x}
 device_id=${device_id#0x}
+class_id=${class#0x}
 [ "$expected_ids" = "$vendor:$device_id" ] || \
 	fail "device identity $vendor:$device_id does not match $expected_ids"
+
+if [ -n "$expected_class" ]; then
+	[ "$expected_class" = "$class_id" ] || \
+		fail "device class $class_id does not match $expected_class"
+fi
+
+subsystem_vendor=$(cat "$device/subsystem_vendor")
+subsystem_device=$(cat "$device/subsystem_device")
+subsystem_vendor=${subsystem_vendor#0x}
+subsystem_device=${subsystem_device#0x}
+if [ -n "$expected_subsystem_ids" ]; then
+	[ "$expected_subsystem_ids" = "$subsystem_vendor:$subsystem_device" ] || \
+		fail "device subsystem $subsystem_vendor:$subsystem_device does not match $expected_subsystem_ids"
+fi
 
 class_major=$((class >> 16))
 case "$class_major" in
@@ -60,7 +93,7 @@ esac
 
 group_link=$(readlink "$device/iommu_group")
 group=${group_link##*/}
-group_devices=/sys/kernel/iommu_groups/$group/devices
+group_devices=$sysfs_root/kernel/iommu_groups/$group/devices
 [ -d "$group_devices" ] || fail "IOMMU group $group has no device directory"
 group_count=0
 for group_device in "$group_devices"/*; do
@@ -77,7 +110,7 @@ if [ -L "$device/driver" ]; then
 fi
 [ "$driver" = vfio-pci ] || \
 	fail "PCI device is not bound to vfio-pci (driver=$driver)"
-[ -c "/dev/vfio/$group" ] || \
+[ -c "$devfs_root/vfio/$group" ] || \
 	fail "VFIO group cdev is unavailable: /dev/vfio/$group"
 if [ -n "$vfio_cdev" ]; then
 	[ -c "$vfio_cdev" ] || fail "VFIO device cdev is unavailable: $vfio_cdev"
@@ -105,6 +138,12 @@ done < "$device/resource"
 [ "$qualifying_bars" -gt 0 ] || \
 	fail "device has no page-aligned memory BAR of at least $min_bar_bytes bytes"
 
+if [ -r "$device/sriov_totalvfs" ]; then
+	sriov_totalvfs=$(cat "$device/sriov_totalvfs")
+	[ "$sriov_totalvfs" -eq 0 ] || \
+		fail "endpoint exposes SR-IOV virtual functions ($sriov_totalvfs)"
+fi
+
 irq_count=0
 if [ -d "$device/msi_irqs" ]; then
 	for irq in "$device/msi_irqs"/*; do
@@ -118,7 +157,7 @@ if [ "$irq_count" -gt 0 ]; then
 	echo "$lspci_output" | grep -Eq 'Capabilities: \[[^]]+\] MSI(-X)?:' || \
 		fail "device reports MSI IRQs without an MSI/MSI-X capability"
 	echo "$lspci_output" | grep -Eq \
-		'Capabilities: \[[^]]+\] MSI-X:|Capabilities: \[[^]]+\] MSI:.*Maskable\+' || \
+		'Capabilities: \[[^]]+\] MSI(-X)?:.*Maskable\+' || \
 		fail "device interrupts are not generically maskable"
 fi
 
@@ -131,7 +170,7 @@ case "$reset_method" in
 	;;
 esac
 
-echo "pci=$pci ids=$vendor:$device_id class=$class iommu_group=$group"
+echo "pci=$pci ids=$vendor:$device_id subsystem=$subsystem_vendor:$subsystem_device class=$class_id iommu_group=$group"
 echo "driver=$driver reset_method=$reset_method"
 echo "qualifying_memory_bars=$qualifying_bars"
 echo "largest_bar_bytes=$largest_bar_bytes"

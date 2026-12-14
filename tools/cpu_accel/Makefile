@@ -147,6 +147,9 @@ test-uapi-abi23-compat: test-uapi-abi23-compat.o
 test-vfio-admission: test-vfio-admission.o libcpu_accel.o
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
+test-vfio-endpoint-preflight:
+	sh ./test-vfio-endpoint-preflight-fixture.sh
+
 test-uapi-sdk-fallback: test-uapi-sdk-fallback.o libcpu_accel.o
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
@@ -221,4 +224,5 @@ clean:
 	test-thermal-cooling-owner \
 	test-cpuidle-state-owner \
 	test-rcu-nocb-admission \
-	test-rcu-callback-routing rcu-probe stop-machine-probe
+	test-rcu-callback-routing test-vfio-endpoint-preflight \
+	rcu-probe stop-machine-probe

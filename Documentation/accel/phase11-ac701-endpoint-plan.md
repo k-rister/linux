@@ -66,6 +66,11 @@ The preflight is an admission gate, not a semantic proof. Passing it does not
 validate mailbox, DMA, reset, or quiesce behavior. Those are validated by the
 device profile below.
 
+The reproducible build, artifact, and manifest requirements are defined in
+`phase11-ac701-fpga-build-spec.md`. The manifest schema and an illustrative
+example are in `tools/cpu_accel/ac701-endpoint-manifest.schema.json` and
+`tools/cpu_accel/ac701-endpoint-manifest.example.json`.
+
 ## Minimal FPGA function contract
 
 The first image exposes one 4-KiB BAR. All registers are 32-bit and little

@@ -150,6 +150,11 @@ test-vfio-admission: test-vfio-admission.o libcpu_accel.o
 test-vfio-endpoint-preflight:
 	sh ./test-vfio-endpoint-preflight-fixture.sh
 
+test-ac701-endpoint-manifest:
+	python3 ./validate-ac701-endpoint-manifest.py \
+	  --schema ./ac701-endpoint-manifest.schema.json \
+	  --manifest ./ac701-endpoint-manifest.example.json
+
 test-uapi-sdk-fallback: test-uapi-sdk-fallback.o libcpu_accel.o
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
@@ -225,4 +230,5 @@ clean:
 	test-cpuidle-state-owner \
 	test-rcu-nocb-admission \
 	test-rcu-callback-routing test-vfio-endpoint-preflight \
+	test-ac701-endpoint-manifest \
 	rcu-probe stop-machine-probe

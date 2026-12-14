@@ -1,0 +1,103 @@
+{
+  "manifest_version": "1",
+  "board": {
+    "name": "AMD/Xilinx AC701",
+    "part": "XC7A200T-2FBG676C",
+    "serial_number": "pending",
+    "revision": "A"
+  },
+  "pci_identity": {
+    "vendor_id": "10ee",
+    "device_id": "0007",
+    "subsystem_vendor_id": "1022",
+    "subsystem_device_id": "0005",
+    "class_code": "ff0000",
+    "bar0_size_bytes": 4096,
+    "bar0_prefetchable": false
+  },
+  "link": {
+    "width_lanes": 4,
+    "speed_generation": 2
+  },
+  "dma": {
+    "length_bytes": 4096,
+    "max_outstanding_commands": 1,
+    "directions": [
+      "to_device",
+      "from_device"
+    ],
+    "address_bits": 64,
+    "alignment_bytes": 4096
+  },
+  "timing": {
+    "command_timeout_ms": 100,
+    "poll_interval_ms": 1,
+    "reset_timeout_ms": 100
+  },
+  "interrupts": {
+    "mode": "maskable_msi",
+    "maskable": true,
+    "active_path_masked": true
+  },
+  "reset": {
+    "method": "flr",
+    "timeout_ms": 100,
+    "bounded_failure": true
+  },
+  "build": {
+    "tool": "AMD/Xilinx Vivado",
+    "version": "2024.2",
+    "command": "vivado -mode batch -source ac701-endpoint.tcl",
+    "source_commit": "0000000000000000000000000000000000000000",
+    "source_repository": "https://github.com/k-rister/linux.git",
+    "build_date": "2026-12-14",
+    "environment": "Linux x86_64"
+  },
+  "artifacts": {
+    "bitstream_path": "build/ac701-endpoint.bit",
+    "bitstream_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "manifest_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "build_log_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "register_map": {
+    "ident_magic": 0,
+    "ident_version": 4,
+    "control": 8,
+    "status": 12,
+    "interrupt_enable": 16,
+    "interrupt_status": 20,
+    "reset_control": 24,
+    "reset_status": 28,
+    "mailbox_host_to_device": 32,
+    "mailbox_device_to_host": 36,
+    "mailbox_sequence": 40,
+    "dma_read_address_low": 48,
+    "dma_read_address_high": 52,
+    "dma_write_address_low": 56,
+    "dma_write_address_high": 60,
+    "dma_length": 64,
+    "dma_pattern": 68,
+    "dma_status": 72
+  },
+  "acceptance": {
+    "dedicated_function": true,
+    "sriov_totalvfs": 0,
+    "single_iommu_group": true,
+    "production_service": false
+  },
+  "preflight": {
+    "command": "tools/cpu_accel/test-vfio-endpoint-preflight.sh 0000:xx:00.0",
+    "expected_marker": "ENDPOINT_GENERIC_PREFLIGHT=PASS",
+    "expected_pci_ids": "10ee:0007",
+    "expected_subsystem_ids": "1022:0005",
+    "expected_class": "ff0000"
+  },
+  "validation": {
+    "admission_command": "tools/cpu_accel/test-vfio-admission",
+    "mailbox_command": "tools/cpu_accel/test-ac701-mailbox",
+    "dma_command": "tools/cpu_accel/test-ac701-dma",
+    "mmio_command": "tools/cpu_accel/test-ac701-mmio",
+    "reset_command": "tools/cpu_accel/test-ac701-reset",
+    "quiesce_command": "tools/cpu_accel/test-ac701-quiesce"
+  }
+}

@@ -181,8 +181,9 @@ An AMD/Xilinx AC701 has been ordered as the first dedicated full-device
 endpoint. It is a programmable FPGA board, so its usable PCIe identity is
 defined by a custom image rather than assumed from a board database. The
 preparation contract, minimal register map, and hardware validation matrix
-are recorded in `phase11-ac701-endpoint-plan.md`. No AC701 image has been
-programmed or validated yet.
+are recorded in `phase11-ac701-endpoint-plan.md`; the reproducible build and
+manifest requirements are recorded in `phase11-ac701-fpga-build-spec.md`. No
+AC701 image has been programmed or validated yet.
 
 ### Admission-only AMD dummy-function profile
 

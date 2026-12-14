@@ -76,6 +76,10 @@ The first synthesizable control core and its golden-model tests are under
 bounded command sequencing, but it is not yet the complete PCIe endpoint or
 the final bitstream.
 
+`tools/cpu_accel/ac701/ac701_inventory.py` records the PCI identity, BAR,
+IOMMU-group, driver, reset, SR-IOV, and link facts needed to build the real
+endpoint manifest when the board arrives.
+
 ## Minimal FPGA function contract
 
 The first image exposes one 4-KiB BAR. All registers are 32-bit and little
